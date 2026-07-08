@@ -1,0 +1,182 @@
+"""
+Copyright (c) Facebook, Inc. and its affiliates.
+This source code is licensed under the MIT license found in the
+LICENSE file in the root directory of this source tree.
+"""
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class SSIMLoss(nn.Module):
+    """
+    SSIM loss module.
+    """
+
+    def __init__(self, win_size: int = 7, k1: float = 0.01, k2: float = 0.03):
+        """
+        Args:
+            win_size: Window size for SSIM calculation.
+            k1: k1 parameter for SSIM calculation.
+            k2: k2 parameter for SSIM calculation.
+        """
+        super().__init__()
+        self.win_size = win_size
+        self.k1, self.k2 = k1, k2
+        self.register_buffer("w", torch.ones(1, 1, win_size, win_size) / win_size ** 2)
+        NP = win_size ** 2
+        self.cov_norm = NP / (NP - 1)
+
+    def ssim_map(self, X, Y, data_range):
+        if X.dim() == 3:
+            X = X.unsqueeze(1)
+        if Y.dim() == 3:
+            Y = Y.unsqueeze(1)
+        if X.dim() != 4 or Y.dim() != 4:
+            raise ValueError("SSIM expects inputs with shape (B, H, W) or (B, 1, H, W).")
+
+        data_range = torch.as_tensor(data_range, device=X.device, dtype=X.dtype)
+        if data_range.dim() == 0:
+            data_range = data_range.expand(X.shape[0])
+        data_range = data_range.reshape(-1, 1, 1, 1)
+        if data_range.shape[0] == 1 and X.shape[0] != 1:
+            data_range = data_range.expand(X.shape[0], -1, -1, -1)
+
+        w = self.w.to(device=X.device, dtype=X.dtype)
+        C1 = (self.k1 * data_range) ** 2
+        C2 = (self.k2 * data_range) ** 2
+        ux = F.conv2d(X, w)
+        uy = F.conv2d(Y, w)
+        uxx = F.conv2d(X * X, w)
+        uyy = F.conv2d(Y * Y, w)
+        uxy = F.conv2d(X * Y, w)
+        vx = self.cov_norm * (uxx - ux * ux)
+        vy = self.cov_norm * (uyy - uy * uy)
+        vxy = self.cov_norm * (uxy - ux * uy)
+        A1, A2, B1, B2 = (
+            2 * ux * uy + C1,
+            2 * vxy + C2,
+            ux ** 2 + uy ** 2 + C1,
+            vx + vy + C2,
+        )
+        D = B1 * B2
+        S = (A1 * A2) / D
+        return S[:, 0]
+
+    def forward(self, X, Y, data_range):
+        S = self.ssim_map(X, Y, data_range)
+        return 1 - S.mean()
+
+
+class CompositeReconLoss(nn.Module):
+    """Foreground SSIM + bbox SSIM + a small normalized L1 stabilizer."""
+
+    def __init__(
+        self,
+        full_ssim_weight: float = 1.0,
+        bbox_ssim_weight: float = 1.0,
+        l1_weight: float = 0.05,
+        bbox_l1_boost: float = 3.0,
+        foreground_threshold: float = 2e-5,
+    ):
+        super().__init__()
+        self.ssim = SSIMLoss()
+        self.full_ssim_weight = full_ssim_weight
+        self.bbox_ssim_weight = bbox_ssim_weight
+        self.l1_weight = l1_weight
+        self.bbox_l1_boost = bbox_l1_boost
+        self.foreground_threshold = foreground_threshold
+
+    def _dilate(self, mask, iterations):
+        for _ in range(iterations):
+            mask = F.max_pool2d(mask, kernel_size=3, stride=1, padding=1)
+        return mask
+
+    def _erode(self, mask, iterations):
+        for _ in range(iterations):
+            mask = 1.0 - F.max_pool2d(1.0 - mask, kernel_size=3, stride=1, padding=1)
+        return mask
+
+    def _foreground_mask(self, target):
+        with torch.no_grad():
+            mask = (target > self.foreground_threshold).float().unsqueeze(1)
+            mask = self._erode(mask, 1)
+            mask = self._dilate(mask, 15)
+            mask = self._erode(mask, 14)
+            empty = mask.flatten(1).sum(dim=1) <= 0
+            if empty.any():
+                mask[empty] = 1.0
+        return mask[:, 0]
+
+    def _match_mask(self, mask, target):
+        if mask is None:
+            return None
+        if mask.dim() == 4 and mask.shape[1] == 1:
+            mask = mask[:, 0]
+        if mask.dim() == 2:
+            mask = mask.unsqueeze(0)
+        mask = mask.to(device=target.device, dtype=target.dtype)
+        if mask.shape[-2:] != target.shape[-2:]:
+            mask = F.interpolate(mask.unsqueeze(1), size=target.shape[-2:], mode="nearest")[:, 0]
+        return mask
+
+    def _weighted_ssim_loss(self, output, target, data_range, weight_mask):
+        weight_mask = self._match_mask(weight_mask, target)
+        if weight_mask is None:
+            return self.ssim(output, target, data_range)
+
+        pad = self.ssim.win_size // 2
+        masked_output = output * weight_mask
+        masked_target = target * weight_mask
+        ssim_map = self.ssim.ssim_map(masked_output, masked_target, data_range)
+        valid_mask = weight_mask[:, pad:-pad, pad:-pad] if pad > 0 else weight_mask
+        denom = valid_mask.flatten(1).sum(dim=1)
+        valid = denom > 0
+        if not valid.any():
+            return output.new_tensor(0.0)
+
+        per_sample = ((1.0 - ssim_map) * valid_mask).flatten(1).sum(dim=1)
+        per_sample = per_sample[valid] / denom[valid].clamp_min(1.0)
+        return per_sample.mean()
+
+    def _weighted_l1_loss(self, output, target, data_range, foreground_mask, bbox_mask):
+        foreground_mask = self._match_mask(foreground_mask, target)
+        bbox_mask = self._match_mask(bbox_mask, target)
+        weight = foreground_mask
+        if bbox_mask is not None:
+            weight = weight + self.bbox_l1_boost * bbox_mask
+
+        data_range = torch.as_tensor(data_range, device=output.device, dtype=output.dtype)
+        data_range = data_range.reshape(-1, 1, 1).clamp_min(1e-8)
+        error = (output - target).abs() / data_range
+        denom = weight.flatten(1).sum(dim=1).clamp_min(1.0)
+        return ((error * weight).flatten(1).sum(dim=1) / denom).mean()
+
+    def forward(self, output, target, data_range, bbox_mask=None):
+        foreground_mask = self._foreground_mask(target)
+        loss = output.new_tensor(0.0)
+
+        if self.full_ssim_weight:
+            loss = loss + self.full_ssim_weight * self._weighted_ssim_loss(
+                output,
+                target,
+                data_range,
+                foreground_mask,
+            )
+        if self.bbox_ssim_weight and bbox_mask is not None:
+            loss = loss + self.bbox_ssim_weight * self._weighted_ssim_loss(
+                output,
+                target,
+                data_range,
+                bbox_mask,
+            )
+        if self.l1_weight:
+            loss = loss + self.l1_weight * self._weighted_l1_loss(
+                output,
+                target,
+                data_range,
+                foreground_mask,
+                bbox_mask,
+            )
+        return loss

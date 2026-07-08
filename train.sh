@@ -1,0 +1,17 @@
+python train.py \
+  -b 1 \
+  -e 5 \
+  -l 0.001 \
+  -r 10 \
+  -n 'e2e_varnet' \
+  -t '../Data/train/' \
+  -v '../Data/val/' \
+  --model 'e2e_varnet' \
+  --e2e-varnet-variant 'moe_varnet' \
+  --cascade 1 \
+  --chans 9 \
+  --sens_chans 4 \
+  --full-ssim-weight 1.0 \
+  --bbox-ssim-weight 1.0 \
+  --l1-weight 0.05 \
+  --bbox-l1-boost 3.0

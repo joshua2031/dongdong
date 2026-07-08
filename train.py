@@ -1,0 +1,57 @@
+import argparse
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from model.registry import add_model_args
+
+
+def parse():
+    parser = argparse.ArgumentParser(description='Train an MRI reconstruction model on FastMRI challenge data',
+                                    formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.add_argument('-g', '--GPU-NUM', type=int, default=0, help='GPU number to allocate')
+    parser.add_argument('-b', '--batch-size', type=int, default=1, help='Batch size')
+    parser.add_argument('-e', '--num-epochs', type=int, default=1, help='Number of epochs')
+    parser.add_argument('-l', '--lr', type=float, default=1e-3, help='Learning rate')
+    parser.add_argument('-r', '--report-interval', type=int, default=500, help='Report interval')
+    parser.add_argument('-n', '--net-name', type=Path, default='e2e_varnet', help='Name of network')
+    parser.add_argument('-t', '--data-path-train', type=Path, default='../Data/train/', help='Directory of train data')
+    parser.add_argument('-v', '--data-path-val', type=Path, default='../Data/val/', help='Directory of validation data')
+
+    add_model_args(parser)
+    parser.add_argument('--full-ssim-weight', type=float, default=1.0, help='Foreground full-SSIM loss weight')
+    parser.add_argument('--bbox-ssim-weight', type=float, default=1.0, help='Bounding-box SSIM loss weight')
+    parser.add_argument('--l1-weight', type=float, default=0.05, help='Small normalized L1 stabilizer weight')
+    parser.add_argument('--bbox-l1-boost', type=float, default=3.0, help='Extra L1 weight inside lesion bounding boxes')
+    parser.add_argument('--input-key', type=str, default='kspace', help='Name of input key')
+    parser.add_argument('--target-key', type=str, default='image_label', help='Name of target key')
+    parser.add_argument('--max-key', type=str, default='max', help='Name of max key in attributes')
+    parser.add_argument('--seed', type=int, default=430, help='Fix random seed')
+
+    args = parser.parse_args()
+    return args
+
+if __name__ == '__main__':
+    args = parse()
+    
+    # fix seed
+    if args.seed is not None:
+        from common.utils import seed_fix
+
+        seed_fix(args.seed)
+
+    result_root = Path('../result') / args.net_name
+    args.exp_dir = result_root / 'checkpoints'
+    args.val_dir = result_root / 'reconstructions_val'
+    args.main_dir = result_root / Path(__file__).name
+    args.val_loss_dir = result_root
+
+    args.exp_dir.mkdir(parents=True, exist_ok=True)
+    args.val_dir.mkdir(parents=True, exist_ok=True)
+
+    from engine.trainer import train
+
+    train(args)
