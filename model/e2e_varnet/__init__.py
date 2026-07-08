@@ -17,6 +17,11 @@ def add_model_args(parser):
         default=6.0,
         help="Mask density threshold for routing acc4 vs acc8 experts",
     )
+    group.add_argument(
+        "--use-checkpoint",
+        action="store_true",
+        help="Use gradient checkpointing inside VarNet cascades to reduce VRAM",
+    )
 
 
 def build_model(args):
@@ -28,4 +33,5 @@ def build_model(args):
         chans=args.chans,
         sens_chans=args.sens_chans,
         moe_acc_threshold=getattr(args, "moe_acc_threshold", 6.0),
+        use_checkpoint=getattr(args, "use_checkpoint", False),
     )

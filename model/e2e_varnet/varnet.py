@@ -6,6 +6,7 @@ LICENSE file in the root directory of this source tree.
 """
 
 import math
+import inspect
 from typing import List, Tuple
 
 import fastmri
@@ -13,9 +14,19 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from fastmri.data import transforms
+from torch.utils.checkpoint import checkpoint
 
 from .unet import Unet
 from common.utils import center_crop
+
+
+_CHECKPOINT_SUPPORTS_USE_REENTRANT = "use_reentrant" in inspect.signature(checkpoint).parameters
+
+
+def run_checkpointed(module: nn.Module, *args: torch.Tensor) -> torch.Tensor:
+    if _CHECKPOINT_SUPPORTS_USE_REENTRANT:
+        return checkpoint(module, *args, use_reentrant=False)
+    return checkpoint(module, *args)
 
 
 class NormUnet(nn.Module):
@@ -245,6 +256,7 @@ class VarNet(nn.Module):
         sens_pools: int = 4,
         chans: int = 18,
         pools: int = 4,
+        use_checkpoint: bool = False,
     ):
         """
         Args:
@@ -263,13 +275,32 @@ class VarNet(nn.Module):
         self.cascades = nn.ModuleList(
             [VarNetBlock(NormUnet(chans, pools)) for _ in range(num_cascades)]
         )
+        self.use_checkpoint = use_checkpoint
+
+    def _run_cascade(
+        self,
+        cascade: nn.Module,
+        kspace_pred: torch.Tensor,
+        masked_kspace: torch.Tensor,
+        mask: torch.Tensor,
+        sens_maps: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.use_checkpoint and self.training:
+            return run_checkpointed(cascade, kspace_pred, masked_kspace, mask, sens_maps)
+        return cascade(kspace_pred, masked_kspace, mask, sens_maps)
 
     def forward(self, masked_kspace: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         sens_maps = self.sens_net(masked_kspace, mask)
         kspace_pred = masked_kspace.clone()
 
         for cascade in self.cascades:
-            kspace_pred = cascade(kspace_pred, masked_kspace, mask, sens_maps)
+            kspace_pred = self._run_cascade(
+                cascade,
+                kspace_pred,
+                masked_kspace,
+                mask,
+                sens_maps,
+            )
         return combine_and_crop(kspace_pred)
 
 
@@ -284,6 +315,7 @@ class MoEVarNet(nn.Module):
         chans: int = 18,
         pools: int = 4,
         acc4_threshold: float = 6.0,
+        use_checkpoint: bool = False,
     ):
         super().__init__()
         self.sens_net = SensitivityModel(sens_chans, sens_pools)
@@ -294,6 +326,7 @@ class MoEVarNet(nn.Module):
             [VarNetBlock(NormUnet(chans, pools)) for _ in range(num_cascades)]
         )
         self.acc4_threshold = acc4_threshold
+        self.use_checkpoint = use_checkpoint
 
     def estimate_acceleration(self, mask: torch.Tensor) -> torch.Tensor:
         squeezed_mask = mask[:, 0, 0, :, 0].float()
@@ -314,7 +347,16 @@ class MoEVarNet(nn.Module):
     ) -> torch.Tensor:
         kspace_pred = masked_kspace.clone()
         for cascade in cascades:
-            kspace_pred = cascade(kspace_pred, masked_kspace, mask, sens_maps)
+            if self.use_checkpoint and self.training:
+                kspace_pred = run_checkpointed(
+                    cascade,
+                    kspace_pred,
+                    masked_kspace,
+                    mask,
+                    sens_maps,
+                )
+            else:
+                kspace_pred = cascade(kspace_pred, masked_kspace, mask, sens_maps)
         return combine_and_crop(kspace_pred)
 
     def forward(self, masked_kspace: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -344,15 +386,22 @@ def build_varnet_model(
     chans: int,
     sens_chans: int,
     moe_acc_threshold: float = 6.0,
+    use_checkpoint: bool = False,
 ) -> nn.Module:
     if model_type == "varnet":
-        return VarNet(num_cascades=num_cascades, chans=chans, sens_chans=sens_chans)
+        return VarNet(
+            num_cascades=num_cascades,
+            chans=chans,
+            sens_chans=sens_chans,
+            use_checkpoint=use_checkpoint,
+        )
     if model_type == "moe_varnet":
         return MoEVarNet(
             num_cascades=num_cascades,
             chans=chans,
             sens_chans=sens_chans,
             acc4_threshold=moe_acc_threshold,
+            use_checkpoint=use_checkpoint,
         )
     raise ValueError(f"Unknown model_type: {model_type}")
 

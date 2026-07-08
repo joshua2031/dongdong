@@ -16,7 +16,9 @@ def train_epoch(args, epoch, model, data_loader, optimizer, loss_type):
     device = next(model.parameters()).device
     start_epoch = start_iter = time.perf_counter()
     len_loader = len(data_loader)
+    accum_steps = max(1, int(getattr(args, "accum_steps", 1)))
     total_loss = 0.
+    optimizer.zero_grad(set_to_none=True)
 
     for iter, data in enumerate(data_loader):
         mask, kspace, target, maximum, bbox_mask, _, _ = data
@@ -28,9 +30,17 @@ def train_epoch(args, epoch, model, data_loader, optimizer, loss_type):
 
         output = model(kspace, mask)
         loss = loss_type(output, target, maximum, bbox_mask)
-        optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
+
+        group_start = (iter // accum_steps) * accum_steps
+        group_end = min(group_start + accum_steps, len_loader)
+        group_size = group_end - group_start
+        (loss / group_size).backward()
+
+        is_update_step = ((iter + 1) % accum_steps == 0) or (iter + 1 == len_loader)
+        if is_update_step:
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+
         total_loss += loss.item()
 
         if iter % args.report_interval == 0:
@@ -38,6 +48,7 @@ def train_epoch(args, epoch, model, data_loader, optimizer, loss_type):
                 f'Epoch = [{epoch:3d}/{args.num_epochs:3d}] '
                 f'Iter = [{iter:4d}/{len(data_loader):4d}] '
                 f'Loss = {loss.item():.4g} '
+                f'Accum = [{(iter % accum_steps) + 1}/{group_size}] '
                 f'Time = {time.perf_counter() - start_iter:.4f}s',
             )
             start_iter = time.perf_counter()
@@ -112,12 +123,20 @@ def train(args):
     else:
         print('Current device: CPU')
 
+    if getattr(args, "accum_steps", 1) < 1:
+        raise ValueError("--accum-steps must be at least 1")
+    effective_batch_size = args.batch_size * args.accum_steps
+    print(
+        f'Gradient accumulation: {args.accum_steps} step(s), '
+        f'effective batch size: {effective_batch_size}'
+    )
+
     model = build_model(args)
     model.to(device=device)
 
     loss_type = CompositeReconLoss(
         full_ssim_weight=getattr(args, "full_ssim_weight", 1.0),
-        bbox_ssim_weight=getattr(args, "bbox_ssim_weight", 1.0),
+        bbox_ssim_weight=getattr(args, "bbox_ssim_weight", 0.1),
         l1_weight=getattr(args, "l1_weight", 0.05),
         bbox_l1_boost=getattr(args, "bbox_l1_boost", 3.0),
     ).to(device=device)

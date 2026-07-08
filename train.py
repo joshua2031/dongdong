@@ -20,6 +20,7 @@ def parse():
     parser.add_argument('-n', '--net-name', type=Path, default='e2e_varnet', help='Name of network')
     parser.add_argument('-t', '--data-path-train', type=Path, default='../Data/train/', help='Directory of train data')
     parser.add_argument('-v', '--data-path-val', type=Path, default='../Data/val/', help='Directory of validation data')
+    parser.add_argument('--accum-steps', type=int, default=1, help='Number of micro-batches to accumulate before optimizer step')
 
     add_model_args(parser)
     parser.add_argument('--full-ssim-weight', type=float, default=1.0, help='Foreground full-SSIM loss weight')

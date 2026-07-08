@@ -78,7 +78,9 @@
       * ```--e2e-varnet-variant``` : `moe_varnet` 또는 `varnet`
       * ```--full-ssim-weight```, ```--bbox-ssim-weight```, ```--l1-weight``` : composite loss weight
       * ```--moe-acc-threshold``` : mask density로 acc4/acc8 expert를 나누는 threshold. 기본 6.0.
-   * VarNet은 메모리 사용량이 크므로 batch size는 1을 기본으로 합니다.
+      * ```--use-checkpoint``` : cascade activation을 backward 때 재계산해 VRAM 사용량을 줄입니다.
+      * ```--accum-steps``` : micro-batch gradient를 여러 step 누적합니다. `-b 1 --accum-steps 2`는 effective batch size 2처럼 동작합니다.
+   * VarNet은 메모리 사용량이 크므로 GTX 1080에서는 `-b 1 --use-checkpoint --accum-steps 2`를 기본 실험으로 권장합니다.
 * val 자가채점
    * ```common/metrics.py```의 ```ssim_full```, ```ssim_bbox```로 본인 validation reconstruction의 SSIM을 직접 계산할 수 있습니다. (annotation은 각 image h5의 ```attrs['annotations']```에 포함)
 * ```reconstruct.py``` (leaderboard 데이터 배포 후 사용)
