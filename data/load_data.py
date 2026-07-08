@@ -1,5 +1,4 @@
 import h5py
-import random
 from data.transforms import DataTransform
 from torch.utils.data import Dataset, DataLoader
 from pathlib import Path

@@ -1,19 +1,6 @@
-# E2E-VarNet MoE Baseline
-2026 SNU FastMRI challenge — knee annotation track
-
-* 본 코드는 `FastMRI_challenge` baseline을 바탕으로 `/Users/donghyun/dongdong`에 새로 구축한 실험용 baseline입니다.
-* 기본 모델은 **mask-routed MoE E2E-VarNet**입니다. shared sensitivity map network 뒤에 acc4/acc8 cascade expert를 따로 두고, 입력 mask의 sampling density로 expert를 선택합니다.
-* `--model e2e_varnet --e2e-varnet-variant varnet`을 쓰면 MoE 없이 plain E2E-VarNet baseline으로도 돌릴 수 있습니다.
-* 본 대회는 **knee 데이터만** 사용합니다.
-* 복원 품질은 두 가지 SSIM으로 평가합니다.
-  * **SSIM_full**: foreground mask 내부 영역에 대해 평균한 SSIM
-  * **SSIM_bbox**: fastMRI+ 병변 bounding-box 영역 안에서만 계산한 SSIM
-* 학습 loss는 foreground full SSIM, bbox-mask SSIM, 작은 normalized L1 안정화 항으로 구성했습니다.
-
 ## 1. 폴더 계층
 
 ### 폴더의 전체 구조
-![image](docs/fastmri_folder_structure.png)
 * `dongdong`, `Data`, `result` 폴더가 같은 parent 아래에 있으면 default argument를 활용할 수 있습니다.
 * 본 실험 폴더는 `dongdong`입니다.
 * `Data` 폴더는 MRI data 파일을 담고 있으며 아래에 상세 구조를 첨부하겠습니다.
@@ -52,7 +39,6 @@
 ├── requirements.txt
 ├── train.py
 ├── train.sh
-├── tutorial.ipynb
 ├── common
 │   ├── loss_function.py
 │   ├── metrics.py
@@ -61,10 +47,13 @@
 │   ├── load_data.py
 │   └── transforms.py
 ├── docs
+│   └── fastmri_data_structure.png
 ├── engine
 │   ├── reconstructor.py
 │   └── trainer.py
-├── fastmri/          # 모델들이 공유하는 vendored fastMRI 연산
+├── fastmri/          # 모델들이 공유하는 최소 vendored fastMRI 연산
+│   └── data
+│       └── transforms.py
 └── model
     ├── registry.py   # --model 값에 따라 모델 package 선택
     └── e2e_varnet
