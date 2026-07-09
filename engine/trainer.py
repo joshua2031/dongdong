@@ -99,20 +99,37 @@ def validate(args, model, data_loader, loss_type):
     return metric_loss, num_subjects, reconstructions, targets, None, time.perf_counter() - start
 
 
-def save_model(args, exp_dir, epoch, model, optimizer, best_val_loss, is_new_best):
+def save_model(args, exp_dir, epoch, model, optimizer, best_val_loss, is_new_best, scheduler=None):
+    checkpoint = {
+        'epoch': epoch,
+        'args': args,
+        'model': model.state_dict(),
+        'optimizer': optimizer.state_dict(),
+        'best_val_loss': best_val_loss,
+        'exp_dir': exp_dir
+    }
+    if scheduler is not None:
+        checkpoint['scheduler'] = scheduler.state_dict()
+
     torch.save(
-        {
-            'epoch': epoch,
-            'args': args,
-            'model': model.state_dict(),
-            'optimizer': optimizer.state_dict(),
-            'best_val_loss': best_val_loss,
-            'exp_dir': exp_dir
-        },
+        checkpoint,
         f=exp_dir / 'model.pt'
     )
     if is_new_best:
         shutil.copyfile(exp_dir / 'model.pt', exp_dir / 'best_model.pt')
+
+
+def build_scheduler(args, optimizer):
+    scheduler_name = getattr(args, "lr_scheduler", "none")
+    if scheduler_name == "none":
+        return None
+    if scheduler_name == "cosine":
+        return torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=args.num_epochs,
+            eta_min=getattr(args, "min_lr", 1e-6),
+        )
+    raise ValueError(f"Unsupported lr scheduler: {scheduler_name}")
 
         
 def train(args):
@@ -141,6 +158,12 @@ def train(args):
         bbox_l1_boost=getattr(args, "bbox_l1_boost", 3.0),
     ).to(device=device)
     optimizer = torch.optim.Adam(model.parameters(), args.lr)
+    scheduler = build_scheduler(args, optimizer)
+    if scheduler is not None:
+        print(
+            f'LR scheduler: {args.lr_scheduler} '
+            f'(base_lr={args.lr:g}, min_lr={args.min_lr:g})'
+        )
 
     best_val_loss = torch.tensor(float("inf"), device=device)
     start_epoch = 0
@@ -168,11 +191,15 @@ def train(args):
         is_new_best = val_loss < best_val_loss
         best_val_loss = torch.minimum(best_val_loss, val_loss)
 
-        save_model(args, args.exp_dir, epoch + 1, model, optimizer, best_val_loss, is_new_best)
+        current_lr = optimizer.param_groups[0]['lr']
+        save_model(args, args.exp_dir, epoch + 1, model, optimizer, best_val_loss, is_new_best, scheduler)
         print(
             f'Epoch = [{epoch:4d}/{args.num_epochs:4d}] TrainLoss = {train_loss:.4g} '
-            f'ValLoss = {val_loss:.4g} TrainTime = {train_time:.4f}s ValTime = {val_time:.4f}s',
+            f'ValLoss = {val_loss:.4g} LR = {current_lr:.4g} '
+            f'TrainTime = {train_time:.4f}s ValTime = {val_time:.4f}s',
         )
+        if scheduler is not None:
+            scheduler.step()
 
         if is_new_best:
             print("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@NewRecord@@@@@@@@@@@@@@@@@@@@@@@@@@@@")

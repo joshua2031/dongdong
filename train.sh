@@ -1,16 +1,18 @@
 python train.py \
   -b 1 \
   -e 30 \
-  -l 0.0003 \
+  -l 0.0002 \
+  --lr-scheduler 'cosine' \
+  --min-lr 0.000002 \
   -r 50 \
-  -n 'e2e_varnet_moe_1080_c3_ch12_ckpt_accum2' \
+  -n 'moee2evarnet' \
   -t '../Data/train/' \
   -v '../Data/val/' \
   --accum-steps 2 \
   --model 'e2e_varnet' \
   --e2e-varnet-variant 'moe_varnet' \
-  --cascade 3 \
-  --chans 12 \
+  --cascade 6 \
+  --chans 8 \
   --sens_chans 4 \
   --use-checkpoint \
   --full-ssim-weight 1.0 \

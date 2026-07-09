@@ -1,3 +1,3 @@
 python recon_eval.py \
-  -n 'test_Varnet' \
+  -n 'moee2evarnet' \
   -p '/root/Data/leaderboard'
