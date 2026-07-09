@@ -84,6 +84,10 @@ def load_model(args, device):
             "sens_chans",
             "moe_acc_threshold",
             "use_checkpoint",
+            "acc4_cascade",
+            "acc4_chans",
+            "acc8_cascade",
+            "acc8_chans",
         ):
             if hasattr(saved_args, name):
                 setattr(args, name, getattr(saved_args, name))

@@ -1,9 +1,12 @@
 python train.py \
   -b 1 \
-  -e 30 \
+  -e 50 \
   -l 0.0002 \
   --lr-scheduler 'cosine' \
-  --min-lr 0.000002 \
+  --min-lr 0.00005 \
+  --warmup-epochs 10 \
+  --warmup-start-lr 0.00005 \
+  --max-grad-norm 1.0 \
   -r 50 \
   -n 'moee2evarnet' \
   -t '../Data/train/' \
@@ -14,8 +17,10 @@ python train.py \
   --cascade 6 \
   --chans 8 \
   --sens_chans 4 \
+  --acc8-cascade 10 \
+  --acc8-chans 8 \
   --use-checkpoint \
   --full-ssim-weight 1.0 \
-  --bbox-ssim-weight 0.5 \
+  --bbox-ssim-weight 1.0 \
   --l1-weight 0.05 \
   --bbox-l1-boost 3.0

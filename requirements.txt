@@ -2,5 +2,5 @@ torch
 numpy
 h5py
 scikit-image
-opencv-python
+opencv-python-headless
 packaging

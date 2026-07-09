@@ -17,6 +17,8 @@ def parse():
     parser.add_argument('-e', '--num-epochs', type=int, default=1, help='Number of epochs')
     parser.add_argument('-l', '--lr', type=float, default=1e-3, help='Learning rate')
     parser.add_argument('--min-lr', type=float, default=1e-6, help='Minimum learning rate for cosine scheduler')
+    parser.add_argument('--warmup-epochs', type=int, default=0, help='Linear LR warmup epochs before cosine anneal')
+    parser.add_argument('--warmup-start-lr', type=float, default=None, help='LR at the start of warmup (defaults to --min-lr)')
     parser.add_argument(
         '--lr-scheduler',
         type=str,
@@ -29,6 +31,8 @@ def parse():
     parser.add_argument('-t', '--data-path-train', type=Path, default='../Data/train/', help='Directory of train data')
     parser.add_argument('-v', '--data-path-val', type=Path, default='../Data/val/', help='Directory of validation data')
     parser.add_argument('--accum-steps', type=int, default=1, help='Number of micro-batches to accumulate before optimizer step')
+    parser.add_argument('--resume', action='store_true', help='Resume training from checkpoints/model.pt if it exists')
+    parser.add_argument('--max-grad-norm', type=float, default=1.0, help='Max grad norm for gradient clipping (0 disables)')
 
     add_model_args(parser)
     parser.add_argument('--full-ssim-weight', type=float, default=1.0, help='Foreground full-SSIM loss weight')

@@ -2,14 +2,91 @@ import shutil
 import numpy as np
 import torch
 import time
+import json
 
 from collections import defaultdict
+from pathlib import Path
+
+import h5py
+
 from data.load_data import create_data_loaders
-from common.utils import save_reconstructions, ssim_loss
+from common.utils import save_reconstructions
 from common.loss_function import CompositeReconLoss
+from common.metrics import SSIM, foreground_mask, ssim_full, ssim_bbox
 from model.registry import build_model
 
 import os
+
+
+def _load_annotations(attrs):
+    """Parse the `annotations` H5 attr the same way the leaderboard scorer does."""
+    ann = attrs.get("annotations", "{}")
+    if isinstance(ann, bytes):
+        ann = ann.decode("utf-8")
+    if hasattr(ann, "item"):
+        ann = ann.item()
+    if isinstance(ann, dict):
+        return ann
+    if not ann:
+        return {}
+    try:
+        return json.loads(ann)
+    except (TypeError, json.JSONDecodeError):
+        return {}
+
+
+def evaluate_metric(args, reconstructions, targets):
+    """Leaderboard-style scoring on the validation set (mirrors recon_eval.py).
+
+    SSIM_full is averaged over every slice inside its foreground mask; SSIM_bbox
+    is averaged over annotation boxes only. Each is micro-averaged within acc4 /
+    acc8 and then the two accelerations are macro-averaged, exactly like the
+    leaderboard `(acc4 + acc8) / 2`. Final score = 0.5*full + 0.5*bbox.
+    """
+    device = torch.device(f'cuda:{args.GPU_NUM}' if torch.cuda.is_available() else 'cpu')
+    ssim = SSIM().to(device=device)
+    image_dir = Path(args.data_path_val) / "image"
+
+    full = {"acc4": [0.0, 0], "acc8": [0.0, 0]}
+    bbox = {"acc4": [0.0, 0], "acc8": [0.0, 0]}
+
+    for fname, recon_vol in reconstructions.items():
+        acc = "acc4" if "acc4" in str(fname) else "acc8"
+        target_vol = targets[fname]
+        with h5py.File(image_dir / fname, "r") as hf:
+            maximum = hf.attrs["max"]
+            annotations = _load_annotations(dict(hf.attrs))
+
+        for s in range(target_vol.shape[0]):
+            target_np = target_vol[s]
+            recon_t = torch.from_numpy(recon_vol[s]).to(device=device)
+            target_t = torch.from_numpy(target_np).to(device=device)
+            mask_t = torch.from_numpy(foreground_mask(target_np)).to(device=device).float()
+
+            value = ssim_full(ssim, recon_t, target_t, mask_t, maximum)
+            if value is not None:
+                full[acc][0] += value
+                full[acc][1] += 1
+            for box in annotations.get(str(s), []):
+                value = ssim_bbox(ssim, recon_t, target_t, box, maximum)
+                if value is not None:
+                    bbox[acc][0] += value
+                    bbox[acc][1] += 1
+
+    def _macro(scores):
+        a4 = scores["acc4"][0] / scores["acc4"][1] if scores["acc4"][1] > 0 else 0.0
+        a8 = scores["acc8"][0] / scores["acc8"][1] if scores["acc8"][1] > 0 else 0.0
+        return (a4 + a8) / 2, a4, a8
+
+    full_score, f4, f8 = _macro(full)
+    bbox_score, b4, b8 = _macro(bbox)
+    return {
+        "score": 0.5 * full_score + 0.5 * bbox_score,
+        "ssim_full": full_score,
+        "ssim_bbox": bbox_score,
+        "full_acc4": f4, "full_acc8": f8,
+        "bbox_acc4": b4, "bbox_acc8": b8,
+    }
 
 def train_epoch(args, epoch, model, data_loader, optimizer, loss_type):
     model.train()
@@ -17,6 +94,7 @@ def train_epoch(args, epoch, model, data_loader, optimizer, loss_type):
     start_epoch = start_iter = time.perf_counter()
     len_loader = len(data_loader)
     accum_steps = max(1, int(getattr(args, "accum_steps", 1)))
+    max_grad_norm = float(getattr(args, "max_grad_norm", 0.0))
     total_loss = 0.
     optimizer.zero_grad(set_to_none=True)
 
@@ -38,6 +116,8 @@ def train_epoch(args, epoch, model, data_loader, optimizer, loss_type):
 
         is_update_step = ((iter + 1) % accum_steps == 0) or (iter + 1 == len_loader)
         if is_update_step:
+            if max_grad_norm > 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
 
@@ -66,7 +146,7 @@ def validate(args, model, data_loader, loss_type):
     total_examples = 0
 
     with torch.no_grad():
-        for iter, data in enumerate(data_loader):
+        for data in data_loader:
             mask, kspace, target, maximum, bbox_mask, fnames, slices = data
             kspace = kspace.to(device=device, non_blocking=True)
             mask = mask.to(device=device, non_blocking=True)
@@ -90,22 +170,22 @@ def validate(args, model, data_loader, loss_type):
         targets[fname] = np.stack(
             [out for _, out in sorted(targets[fname].items())]
         )
-    if total_examples > 0:
-        metric_loss = total_loss
-        num_subjects = total_examples
-    else:
-        metric_loss = sum([ssim_loss(targets[fname], reconstructions[fname]) for fname in reconstructions])
-        num_subjects = len(reconstructions)
-    return metric_loss, num_subjects, reconstructions, targets, None, time.perf_counter() - start
+
+    # Composite loss is kept only as a training monitor; model selection uses the
+    # leaderboard metric below (SSIM_full / SSIM_bbox, acc4/acc8 separated).
+    val_loss = total_loss / max(1, total_examples)
+    metric = evaluate_metric(args, reconstructions, targets)
+    return val_loss, metric, reconstructions, targets, time.perf_counter() - start
 
 
-def save_model(args, exp_dir, epoch, model, optimizer, best_val_loss, is_new_best, scheduler=None):
+def save_model(args, exp_dir, epoch, model, optimizer, best_score, is_new_best, scheduler=None):
     checkpoint = {
         'epoch': epoch,
         'args': args,
         'model': model.state_dict(),
         'optimizer': optimizer.state_dict(),
-        'best_val_loss': best_val_loss,
+        'best_score': best_score,
+        'best_val_loss': best_score,  # backward-compat: reconstructor/test_part read this key
         'exp_dir': exp_dir
     }
     if scheduler is not None:
@@ -119,16 +199,74 @@ def save_model(args, exp_dir, epoch, model, optimizer, best_val_loss, is_new_bes
         shutil.copyfile(exp_dir / 'model.pt', exp_dir / 'best_model.pt')
 
 
+def load_checkpoint(args, model, optimizer, scheduler, device, val_loss_log):
+    """Restore model/optimizer/scheduler/epoch/best_score from checkpoints/model.pt."""
+    ckpt_path = args.exp_dir / 'model.pt'
+    if not ckpt_path.exists():
+        print(f"--resume set but {ckpt_path} not found; starting from scratch.")
+        return 0, float("-inf"), val_loss_log
+
+    checkpoint = torch.load(ckpt_path, map_location=device, weights_only=False)
+    model.load_state_dict(checkpoint['model'])
+    if 'optimizer' in checkpoint:
+        optimizer.load_state_dict(checkpoint['optimizer'])
+    if scheduler is not None and 'scheduler' in checkpoint:
+        scheduler.load_state_dict(checkpoint['scheduler'])
+
+    start_epoch = int(checkpoint.get('epoch', 0))
+    best_score = checkpoint.get('best_score', float("-inf"))
+    if hasattr(best_score, 'item'):
+        best_score = best_score.item()
+    # An older checkpoint may only carry a (lower-is-better) loss under best_val_loss;
+    # ignore it and let the first resumed epoch re-establish the score-based best.
+    if 'best_score' not in checkpoint:
+        best_score = float("-inf")
+
+    # Continue the val-loss curve if it is on disk and shape-compatible.
+    log_path = os.path.join(args.val_loss_dir, "val_loss_log.npy")
+    if os.path.exists(log_path):
+        prev = np.load(log_path)
+        if prev.ndim == 2 and prev.shape[1] == val_loss_log.shape[1]:
+            val_loss_log = prev[prev[:, 0] < start_epoch]
+
+    print(f"Resumed from {ckpt_path}: start_epoch={start_epoch}, best_score={best_score:.4f}")
+    return start_epoch, best_score, val_loss_log
+
+
 def build_scheduler(args, optimizer):
     scheduler_name = getattr(args, "lr_scheduler", "none")
     if scheduler_name == "none":
         return None
     if scheduler_name == "cosine":
-        return torch.optim.lr_scheduler.CosineAnnealingLR(
+        min_lr = getattr(args, "min_lr", 1e-6)
+        warmup_epochs = int(getattr(args, "warmup_epochs", 0))
+        warmup_epochs = max(0, min(warmup_epochs, args.num_epochs - 1))
+        cosine_epochs = max(1, args.num_epochs - warmup_epochs)
+        cosine = torch.optim.lr_scheduler.CosineAnnealingLR(
             optimizer,
-            T_max=args.num_epochs,
-            eta_min=getattr(args, "min_lr", 1e-6),
+            T_max=cosine_epochs,
+            eta_min=min_lr,
         )
+        if warmup_epochs > 0:
+            # Linear warmup up to base_lr over the first `warmup_epochs` epochs, then
+            # cosine anneal down to min_lr over the remainder. Warmup starts at
+            # --warmup-start-lr (defaults to min_lr, i.e. warm up from the cosine floor).
+            warmup_start_lr = getattr(args, "warmup_start_lr", None)
+            if warmup_start_lr is None or warmup_start_lr <= 0:
+                warmup_start_lr = min_lr
+            start_factor = min(1.0, max(warmup_start_lr / args.lr, 1e-8))
+            warmup = torch.optim.lr_scheduler.LinearLR(
+                optimizer,
+                start_factor=start_factor,
+                end_factor=1.0,
+                total_iters=warmup_epochs,
+            )
+            return torch.optim.lr_scheduler.SequentialLR(
+                optimizer,
+                schedulers=[warmup, cosine],
+                milestones=[warmup_epochs],
+            )
+        return cosine
     raise ValueError(f"Unsupported lr scheduler: {scheduler_name}")
 
         
@@ -162,41 +300,64 @@ def train(args):
     if scheduler is not None:
         print(
             f'LR scheduler: {args.lr_scheduler} '
-            f'(base_lr={args.lr:g}, min_lr={args.min_lr:g})'
+            f'(base_lr={args.lr:g}, min_lr={args.min_lr:g}, '
+            f'warmup_epochs={getattr(args, "warmup_epochs", 0)})'
         )
 
-    best_val_loss = torch.tensor(float("inf"), device=device)
+    best_score = float("-inf")
     start_epoch = 0
 
-    
+    # columns: epoch, composite val loss, SSIM_full, SSIM_bbox, final score
+    val_loss_log = np.empty((0, 5))
+
+    if getattr(args, "resume", False):
+        start_epoch, best_score, val_loss_log = load_checkpoint(
+            args, model, optimizer, scheduler, device, val_loss_log
+        )
+
     train_loader = create_data_loaders(data_path = args.data_path_train, args = args, shuffle=True)
     val_loader = create_data_loaders(data_path = args.data_path_val, args = args)
-    
-    val_loss_log = np.empty((0, 2))
-    for epoch in range(start_epoch, args.num_epochs):
+
+    _run_epochs(
+        args, model, optimizer, scheduler, loss_type,
+        train_loader, val_loader, start_epoch, best_score, val_loss_log,
+    )
+
+
+def _run_epochs(args, model, optimizer, scheduler, loss_type,
+                train_loader, val_loader, start_epoch, best_score, val_loss_log):
+    epoch = start_epoch
+    try:
+      for epoch in range(start_epoch, args.num_epochs):
         print(f'Epoch #{epoch:2d} ............... {args.net_name} ...............')
-        
+
         train_loss, train_time = train_epoch(args, epoch, model, train_loader, optimizer, loss_type)
-        val_loss, num_subjects, reconstructions, targets, inputs, val_time = validate(args, model, val_loader, loss_type)
-        train_loss = torch.tensor(train_loss, device=device)
-        val_loss = torch.tensor(val_loss, device=device)
-        num_subjects = torch.tensor(num_subjects, device=device).clamp_min(1)
-        val_loss = val_loss / num_subjects
-        
-        val_loss_log = np.append(val_loss_log, np.array([[epoch, val_loss.item()]]), axis=0)
+        val_loss, metric, reconstructions, targets, val_time = validate(args, model, val_loader, loss_type)
+        score = metric["score"]
+
+        val_loss_log = np.append(
+            val_loss_log,
+            np.array([[epoch, val_loss, metric["ssim_full"], metric["ssim_bbox"], score]]),
+            axis=0,
+        )
         file_path = os.path.join(args.val_loss_dir, "val_loss_log")
         np.save(file_path, val_loss_log)
         print(f"loss file saved! {file_path}")
 
-        is_new_best = val_loss < best_val_loss
-        best_val_loss = torch.minimum(best_val_loss, val_loss)
+        is_new_best = score > best_score
+        best_score = max(best_score, score)
 
         current_lr = optimizer.param_groups[0]['lr']
-        save_model(args, args.exp_dir, epoch + 1, model, optimizer, best_val_loss, is_new_best, scheduler)
+        save_model(args, args.exp_dir, epoch + 1, model, optimizer, best_score, is_new_best, scheduler)
         print(
             f'Epoch = [{epoch:4d}/{args.num_epochs:4d}] TrainLoss = {train_loss:.4g} '
-            f'ValLoss = {val_loss:.4g} LR = {current_lr:.4g} '
-            f'TrainTime = {train_time:.4f}s ValTime = {val_time:.4f}s',
+            f'ValLoss = {val_loss:.4g} Score = {score:.4f} '
+            f'SSIM_full = {metric["ssim_full"]:.4f} SSIM_bbox = {metric["ssim_bbox"]:.4f} '
+            f'LR = {current_lr:.4g} TrainTime = {train_time:.1f}s ValTime = {val_time:.1f}s',
+        )
+        print(
+            f'  acc4: full={metric["full_acc4"]:.4f} bbox={metric["bbox_acc4"]:.4f} | '
+            f'acc8: full={metric["full_acc8"]:.4f} bbox={metric["bbox_acc8"]:.4f}'
         )
         if scheduler is not None:
             scheduler.step()
@@ -204,7 +365,13 @@ def train(args):
         if is_new_best:
             print("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@NewRecord@@@@@@@@@@@@@@@@@@@@@@@@@@@@")
             start = time.perf_counter()
-            save_reconstructions(reconstructions, args.val_dir, targets=targets, inputs=inputs)
+            save_reconstructions(reconstructions, args.val_dir, targets=targets)
             print(
                 f'ForwardTime = {time.perf_counter() - start:.4f}s',
             )
+    except KeyboardInterrupt:
+        print("\nKeyboardInterrupt — saving a resume checkpoint for the in-progress epoch...")
+        # Save current (possibly mid-epoch) weights tagged with the current epoch so
+        # --resume re-runs this epoch from the start. best_model.pt is left untouched.
+        save_model(args, args.exp_dir, epoch, model, optimizer, best_score, False, scheduler)
+        print(f"Saved model.pt at epoch {epoch}. Re-run training with --resume to continue.")

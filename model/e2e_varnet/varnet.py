@@ -316,14 +316,26 @@ class MoEVarNet(nn.Module):
         pools: int = 4,
         acc4_threshold: float = 6.0,
         use_checkpoint: bool = False,
+        acc4_num_cascades: int = None,
+        acc4_chans: int = None,
+        acc8_num_cascades: int = None,
+        acc8_chans: int = None,
     ):
         super().__init__()
+        # Per-expert capacity: fall back to the shared num_cascades/chans when a
+        # per-expert override is not given. acc8 (heavier undersampling) can be made
+        # deeper/wider than acc4 by passing acc8_num_cascades / acc8_chans.
+        a4_casc = acc4_num_cascades or num_cascades
+        a4_ch = acc4_chans or chans
+        a8_casc = acc8_num_cascades or num_cascades
+        a8_ch = acc8_chans or chans
+
         self.sens_net = SensitivityModel(sens_chans, sens_pools)
         self.acc4_cascades = nn.ModuleList(
-            [VarNetBlock(NormUnet(chans, pools)) for _ in range(num_cascades)]
+            [VarNetBlock(NormUnet(a4_ch, pools)) for _ in range(a4_casc)]
         )
         self.acc8_cascades = nn.ModuleList(
-            [VarNetBlock(NormUnet(chans, pools)) for _ in range(num_cascades)]
+            [VarNetBlock(NormUnet(a8_ch, pools)) for _ in range(a8_casc)]
         )
         self.acc4_threshold = acc4_threshold
         self.use_checkpoint = use_checkpoint
@@ -387,6 +399,10 @@ def build_varnet_model(
     sens_chans: int,
     moe_acc_threshold: float = 6.0,
     use_checkpoint: bool = False,
+    acc4_num_cascades: int = None,
+    acc4_chans: int = None,
+    acc8_num_cascades: int = None,
+    acc8_chans: int = None,
 ) -> nn.Module:
     if model_type == "varnet":
         return VarNet(
@@ -402,6 +418,10 @@ def build_varnet_model(
             sens_chans=sens_chans,
             acc4_threshold=moe_acc_threshold,
             use_checkpoint=use_checkpoint,
+            acc4_num_cascades=acc4_num_cascades,
+            acc4_chans=acc4_chans,
+            acc8_num_cascades=acc8_num_cascades,
+            acc8_chans=acc8_chans,
         )
     raise ValueError(f"Unknown model_type: {model_type}")
 
