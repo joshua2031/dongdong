@@ -12,7 +12,7 @@ def test(args, model, data_loader):
     reconstructions = defaultdict(dict)
     
     with torch.no_grad():
-        for (mask, kspace, _, _, _, fnames, slices) in data_loader:
+        for (mask, kspace, _, _, _, _, fnames, slices) in data_loader:
             kspace = kspace.to(device=device, non_blocking=True)
             mask = mask.to(device=device, non_blocking=True)
             output = model(kspace, mask)

@@ -153,7 +153,40 @@ class CompositeReconLoss(nn.Module):
         denom = weight.flatten(1).sum(dim=1).clamp_min(1.0)
         return ((error * weight).flatten(1).sum(dim=1) / denom).mean()
 
-    def forward(self, output, target, data_range, bbox_mask=None):
+    def _bbox_ssim_loss(self, output, target, data_range, boxes):
+        """Metric-faithful bounding-box SSIM loss.
+
+        Differentiable replica of ``utils/common/metrics.ssim_bbox``: crop each
+        box, take the plain mean of the (1 - SSIM) map inside the crop, and
+        average over boxes (per box, not union-area weighted). Boxes smaller than
+        the SSIM window in either dim are skipped, exactly like the scorer.
+
+        ``boxes`` is ``(B, MAX_BOXES, 4)`` = (x0, y0, x1, y1); zero-padded rows are
+        degenerate (< win) and thus skipped. Boxes are a TRAINING signal only —
+        the model never receives them at inference.
+        """
+        win = self.ssim.win_size
+        data_range = torch.as_tensor(data_range, device=output.device, dtype=output.dtype)
+        if data_range.dim() == 0:
+            data_range = data_range.expand(output.shape[0])
+        total = output.new_tensor(0.0)
+        count = 0
+        for b in range(output.shape[0]):
+            dr = data_range[b]
+            for k in range(boxes.shape[1]):
+                x0, y0, x1, y1 = (int(v) for v in boxes[b, k].tolist())
+                if (x1 - x0) < win or (y1 - y0) < win:
+                    continue
+                recon_crop = output[b, y0:y1, x0:x1].unsqueeze(0)   # (1, h, w)
+                target_crop = target[b, y0:y1, x0:x1].unsqueeze(0)
+                ssim_map = self.ssim.ssim_map(recon_crop, target_crop, dr)
+                total = total + (1.0 - ssim_map).mean()
+                count += 1
+        if count == 0:
+            return output.new_tensor(0.0)
+        return total / count
+
+    def forward(self, output, target, data_range, bbox_mask=None, boxes=None):
         foreground_mask = self._foreground_mask(target)
         loss = output.new_tensor(0.0)
 
@@ -164,12 +197,12 @@ class CompositeReconLoss(nn.Module):
                 data_range,
                 foreground_mask,
             )
-        if self.bbox_ssim_weight and bbox_mask is not None:
-            loss = loss + self.bbox_ssim_weight * self._weighted_ssim_loss(
+        if self.bbox_ssim_weight and boxes is not None:
+            loss = loss + self.bbox_ssim_weight * self._bbox_ssim_loss(
                 output,
                 target,
                 data_range,
-                bbox_mask,
+                boxes,
             )
         if self.l1_weight:
             loss = loss + self.l1_weight * self._weighted_l1_loss(

@@ -133,11 +133,31 @@ def prep_volume(image_path, kspace_path, device):
     }
 
 
+def _num_adj_slices(model):
+    """Adjacent-slice count for 2.5D models (PromptMR); 1 for single-slice models."""
+    net = getattr(model, "net", model)
+    return int(getattr(net, "num_adj_slices", 1))
+
+
 def recon_slice(model, ctx, s):
-    """Reconstruct a single slice (batch=1). Timed by the harness."""
+    """Reconstruct a single slice (batch=1). Timed by the harness.
+
+    For 2.5D models the input k-space of the center slice ``s`` is assembled from
+    its clamped adjacent neighbors (same rule as training); only the center slice
+    is returned. The whole volume was preloaded in ``prep_volume`` (untimed).
+    """
     device = ctx["device"]
     mask = ctx["mask"]
-    kspace = to_tensor(ctx["kspace"][s] * mask)
+    kspace_vol = ctx["kspace"]
+    adj = _num_adj_slices(model)
+    if adj > 1:
+        n = ctx["num_slices"]
+        half = adj // 2
+        idxs = [min(max(s + d, 0), n - 1) for d in range(-half, half + 1)]
+        ks = np.concatenate([kspace_vol[j] for j in idxs], axis=0)  # (adj*coil, H, W)
+    else:
+        ks = kspace_vol[s]
+    kspace = to_tensor(ks * mask)
     kspace = torch.stack((kspace.real, kspace.imag), dim=-1).unsqueeze(0).to(device=device)
     mask_t = torch.from_numpy(mask.reshape(1, 1, kspace.shape[-2], 1).astype(np.float32)).byte()
     mask_t = mask_t.unsqueeze(0).to(device=device)
@@ -159,7 +179,7 @@ def test(args, model, data_loader):
     reconstructions = defaultdict(dict)
 
     with torch.no_grad():
-        for mask, kspace, _, _, _, fnames, slices in data_loader:
+        for mask, kspace, _, _, _, _, fnames, slices in data_loader:
             kspace = kspace.to(device=device, non_blocking=True)
             mask = mask.to(device=device, non_blocking=True)
             output = model(kspace, mask)

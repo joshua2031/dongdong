@@ -15,10 +15,10 @@ python train.py \
   --model 'e2e_varnet' \
   --e2e-varnet-variant 'moe_varnet' \
   --cascade 6 \
-  --chans 8 \
+  --chans 12 \
   --sens_chans 4 \
-  --acc8-cascade 10 \
-  --acc8-chans 8 \
+  --acc8-cascade 12 \
+  --acc8-chans 18 \
   --use-checkpoint \
   --full-ssim-weight 1.0 \
   --bbox-ssim-weight 1.0 \
