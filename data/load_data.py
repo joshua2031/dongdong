@@ -37,11 +37,15 @@ import numpy as np
 # target_key: "image_label"
 # train/val: forward=False
 class SliceData(Dataset):
-    def __init__(self, root, transform, input_key, target_key, forward=False):
+    def __init__(self, root, transform, input_key, target_key, forward=False, num_adj_slices=1):
         self.transform = transform
         self.input_key = input_key
         self.target_key = target_key
         self.forward = forward
+        # 2.5D: number of adjacent slices stacked on the coil axis (odd; 1 = single slice).
+        # The center slice's target/annotations are used; volume boundaries clamp-replicate.
+        assert num_adj_slices % 2 == 1, "num_adj_slices must be odd"
+        self.num_adj_slices = num_adj_slices
         self.image_examples = []
         self.kspace_examples = []
 
@@ -84,7 +88,18 @@ class SliceData(Dataset):
             raise ValueError(f"Image file {image_fname.name} does not match kspace file {kspace_fname.name}")
 
         with h5py.File(kspace_fname, "r") as hf:
-            input = hf[self.input_key][dataslice]
+            ds = hf[self.input_key]
+            if self.num_adj_slices > 1:
+                # stack [dataslice-half .. dataslice+half] on the coil axis, clamping
+                # at volume boundaries (e.g. slice 0 with adj=3 -> [0,0,1]). Per-index
+                # reads (not fancy indexing) so repeated/edge indices are allowed.
+                num_slices = ds.shape[0]
+                half = self.num_adj_slices // 2
+                idxs = [min(max(dataslice + d, 0), num_slices - 1)
+                        for d in range(-half, half + 1)]
+                input = np.concatenate([ds[j] for j in idxs], axis=0)  # (adj*coil, H, W)
+            else:
+                input = ds[dataslice]
             mask =  np.array(hf["mask"])
         if self.forward:
             target = -1
@@ -101,7 +116,7 @@ class SliceData(Dataset):
         return self.transform(mask, input, target, attrs, kspace_fname.name, dataslice)
 
 # max_key: "max"
-def create_data_loaders(data_path, args, shuffle=False, isforward=False):
+def create_data_loaders(data_path, args, shuffle=False, isforward=False, augmentor=None):
     # train/val
     if isforward == False:
         max_key_ = args.max_key
@@ -111,22 +126,32 @@ def create_data_loaders(data_path, args, shuffle=False, isforward=False):
         max_key_ = -1
         target_key_ = -1
 
+    # 2.5D adjacent slices only for PromptMR (VarNet stays single-slice).
+    num_adj_slices = getattr(args, "pmr_adj_slices", 1) if getattr(args, "model", None) == "promptmr" else 1
+
     # SliceData 객체 생성
     # image_examples, kspace_examples 생성
     data_storage = SliceData(
         root=data_path,
-        transform=DataTransform(isforward, max_key_),
+        transform=DataTransform(isforward, max_key_, augmentor=augmentor, num_adj_slices=num_adj_slices),
         input_key=args.input_key,
         target_key=target_key_,
-        forward = isforward
+        forward = isforward,
+        num_adj_slices=num_adj_slices,
     )
 
     # Data loading할 때 __getitem__ 호출
-    data_loader = DataLoader(
+    num_workers = int(getattr(args, "num_workers", 0))
+    loader_kwargs = dict(
         dataset=data_storage,
         batch_size=args.batch_size,
         shuffle=shuffle,
+        num_workers=num_workers,
+        pin_memory=(num_workers > 0),
     )
+    if num_workers > 0:
+        loader_kwargs["persistent_workers"] = True
+    data_loader = DataLoader(**loader_kwargs)
     return data_loader
 
 

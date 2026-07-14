@@ -99,15 +99,16 @@ def train_epoch(args, epoch, model, data_loader, optimizer, loss_type):
     optimizer.zero_grad(set_to_none=True)
 
     for iter, data in enumerate(data_loader):
-        mask, kspace, target, maximum, bbox_mask, _, _ = data
+        mask, kspace, target, maximum, bbox_mask, boxes, _, _ = data
         mask = mask.to(device=device, non_blocking=True)
         kspace = kspace.to(device=device, non_blocking=True)
         target = target.to(device=device, non_blocking=True)
         maximum = maximum.to(device=device, non_blocking=True)
         bbox_mask = bbox_mask.to(device=device, non_blocking=True)
+        boxes = boxes.to(device=device, non_blocking=True)
 
         output = model(kspace, mask)
-        loss = loss_type(output, target, maximum, bbox_mask)
+        loss = loss_type(output, target, maximum, bbox_mask, boxes)
 
         group_start = (iter // accum_steps) * accum_steps
         group_end = min(group_start + accum_steps, len_loader)
@@ -147,14 +148,15 @@ def validate(args, model, data_loader, loss_type):
 
     with torch.no_grad():
         for data in data_loader:
-            mask, kspace, target, maximum, bbox_mask, fnames, slices = data
+            mask, kspace, target, maximum, bbox_mask, boxes, fnames, slices = data
             kspace = kspace.to(device=device, non_blocking=True)
             mask = mask.to(device=device, non_blocking=True)
             target = target.to(device=device, non_blocking=True)
             maximum = maximum.to(device=device, non_blocking=True)
             bbox_mask = bbox_mask.to(device=device, non_blocking=True)
+            boxes = boxes.to(device=device, non_blocking=True)
             output = model(kspace, mask)
-            loss = loss_type(output, target, maximum, bbox_mask)
+            loss = loss_type(output, target, maximum, bbox_mask, boxes)
             total_loss += loss.item() * output.shape[0]
             total_examples += output.shape[0]
 
@@ -295,7 +297,9 @@ def train(args):
         l1_weight=getattr(args, "l1_weight", 0.05),
         bbox_l1_boost=getattr(args, "bbox_l1_boost", 3.0),
     ).to(device=device)
-    optimizer = torch.optim.Adam(model.parameters(), args.lr)
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=args.lr, weight_decay=getattr(args, "weight_decay", 0.0)
+    )
     scheduler = build_scheduler(args, optimizer)
     if scheduler is not None:
         print(
@@ -315,21 +319,30 @@ def train(args):
             args, model, optimizer, scheduler, device, val_loss_log
         )
 
-    train_loader = create_data_loaders(data_path = args.data_path_train, args = args, shuffle=True)
+    from data.mri_augment import build_augmentor
+    augmentor = build_augmentor(args)  # None unless --aug-on; MRAugment applies to train only
+    if augmentor is not None:
+        print(f'MRAugment: on (schedule={getattr(args, "aug_schedule", "exp")}, '
+              f'strength={getattr(args, "aug_strength", 0.0)}, delay={getattr(args, "aug_delay", 0)})')
+
+    train_loader = create_data_loaders(data_path = args.data_path_train, args = args, shuffle=True, augmentor=augmentor)
     val_loader = create_data_loaders(data_path = args.data_path_val, args = args)
 
     _run_epochs(
         args, model, optimizer, scheduler, loss_type,
-        train_loader, val_loader, start_epoch, best_score, val_loss_log,
+        train_loader, val_loader, start_epoch, best_score, val_loss_log, augmentor,
     )
 
 
 def _run_epochs(args, model, optimizer, scheduler, loss_type,
-                train_loader, val_loader, start_epoch, best_score, val_loss_log):
+                train_loader, val_loader, start_epoch, best_score, val_loss_log, augmentor=None):
     epoch = start_epoch
     try:
       for epoch in range(start_epoch, args.num_epochs):
         print(f'Epoch #{epoch:2d} ............... {args.net_name} ...............')
+
+        if augmentor is not None:
+            augmentor.set_epoch(epoch)  # drives the MRAugment probability schedule
 
         train_loss, train_time = train_epoch(args, epoch, model, train_loader, optimizer, loss_type)
         val_loss, metric, reconstructions, targets, val_time = validate(args, model, val_loader, loss_type)
