@@ -119,11 +119,18 @@ class PromptUnet(nn.Module):
 
         # 4. last conv
         if self.n_history > 0:
+            # Build a NEW list instead of mutating the input in place. Under
+            # gradient checkpointing the same list is threaded through every
+            # cascade; in-place writes would let a later cascade corrupt the
+            # saved input that an earlier cascade re-reads during recompute,
+            # producing wrong gradients. (Diverges from upstream, on purpose.)
+            new_history = []
             for i, history_feat_i in enumerate(history_feat):
-                if history_feat_i is None:  # for the first cascade, repeat the current feature
-                    history_feat[i] = torch.cat([torch.tile(current_feat[i], (1, self.n_history, 1, 1))], dim=1)
-                else:  # for the rest cascades: pop the oldest feature and append the current feature
-                    history_feat[i] = torch.cat([current_feat[i], history_feat[i][:, :-self.feature_dim[2 - i]]], dim=1)
+                if history_feat_i is None:  # first cascade: repeat the current feature
+                    new_history.append(torch.tile(current_feat[i], (1, self.n_history, 1, 1)))
+                else:  # rest: pop the oldest feature and append the current one
+                    new_history.append(torch.cat([current_feat[i], history_feat_i[:, :-self.feature_dim[2 - i]]], dim=1))
+            history_feat = new_history
         return self.conv_last(x), history_feat
 
 
@@ -550,15 +557,21 @@ def _prompt_dims(n: int) -> List[int]:
 
 
 def build_promptmr_model(args) -> PromptMRWrapper:
-    n = args.pmr_n_feat0
-    sn = args.pmr_sens_n_feat0
+    # getattr defaults mirror model/promptmr/__init__.add_model_args so the fixed
+    # harness never AttributeErrors even if a checkpoint predates an arg.
+    n = getattr(args, "pmr_n_feat0", 32)
+    sn = getattr(args, "pmr_sens_n_feat0", 16)
     adaptive_input = not getattr(args, "pmr_no_adaptive_input", False)
-    n_buffer = args.pmr_n_buffer if adaptive_input else 0
+    n_buffer = getattr(args, "pmr_n_buffer", 4) if adaptive_input else 0
+    # buffer = [ffx] + [latent]*(n_buffer-3) + [img_zf, ffx-img_zf] needs n_buffer>=3
+    # to stay consistent with in_chans = 2*adj*(1+n_buffer).
+    if adaptive_input and n_buffer < 3:
+        raise ValueError(f"--pmr-n-buffer must be >= 3 when adaptive input is on (got {n_buffer})")
     no_use_ca = not getattr(args, "pmr_use_ca", False)  # default: channel attention removed
 
     net = PromptMR(
-        num_cascades=args.pmr_cascades,
-        num_adj_slices=args.pmr_adj_slices,
+        num_cascades=getattr(args, "pmr_cascades", 8),
+        num_adj_slices=getattr(args, "pmr_adj_slices", 3),
         n_feat0=n,
         feature_dim=_feature_dims(n),
         prompt_dim=_prompt_dims(n),
@@ -576,7 +589,7 @@ def build_promptmr_model(args) -> PromptMRWrapper:
         learnable_prompt=getattr(args, "pmr_learnable_prompt", False),
         adaptive_input=adaptive_input,
         n_buffer=n_buffer,
-        n_history=args.pmr_n_history,
+        n_history=getattr(args, "pmr_n_history", 0),
         use_sens_adj=True,
     )
     return PromptMRWrapper(

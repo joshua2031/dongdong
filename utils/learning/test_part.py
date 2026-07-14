@@ -88,6 +88,21 @@ def load_model(args, device):
             "acc4_chans",
             "acc8_cascade",
             "acc8_chans",
+            # PromptMR hyperparameters — MUST be restored from the checkpoint so the
+            # fixed harness (recon_eval.py, whose argparse has no --pmr-* flags)
+            # rebuilds the exact architecture that was trained. Missing these makes
+            # build_promptmr_model fall back to defaults -> load_state_dict shape
+            # mismatch (or AttributeError).
+            "pmr_cascades",
+            "pmr_adj_slices",
+            "pmr_n_feat0",
+            "pmr_n_history",
+            "pmr_n_buffer",
+            "pmr_sens_n_feat0",
+            "pmr_use_ca",
+            "pmr_no_adaptive_input",
+            "pmr_no_sens_per_coil",
+            "pmr_learnable_prompt",
         ):
             if hasattr(saved_args, name):
                 setattr(args, name, getattr(saved_args, name))
