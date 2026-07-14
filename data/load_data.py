@@ -151,8 +151,23 @@ def create_data_loaders(data_path, args, shuffle=False, isforward=False, augment
     )
     if num_workers > 0:
         loader_kwargs["persistent_workers"] = True
+        # fork() copies the augmentor's numpy RandomState into every worker, so
+        # without re-seeding all workers would draw identical augmentation
+        # transforms. Re-seed numpy + the augmentor RNG per worker.
+        loader_kwargs["worker_init_fn"] = _seed_worker
     data_loader = DataLoader(**loader_kwargs)
     return data_loader
+
+
+def _seed_worker(worker_id):
+    import torch
+    seed = torch.initial_seed() % (2 ** 32)  # torch gives each worker a distinct base seed
+    np.random.seed(seed)
+    info = torch.utils.data.get_worker_info()
+    if info is not None:
+        aug = getattr(getattr(info.dataset, "transform", None), "augmentor", None)
+        if aug is not None and getattr(aug, "pipeline", None) is not None:
+            aug.pipeline.rng = np.random.RandomState(seed)
 
 
 

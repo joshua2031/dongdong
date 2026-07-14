@@ -171,10 +171,11 @@ class CompositeReconLoss(nn.Module):
             data_range = data_range.expand(output.shape[0])
         total = output.new_tensor(0.0)
         count = 0
+        boxes_cpu = boxes.detach().to(device="cpu", dtype=torch.long)  # one sync, indices only
         for b in range(output.shape[0]):
             dr = data_range[b]
-            for k in range(boxes.shape[1]):
-                x0, y0, x1, y1 = (int(v) for v in boxes[b, k].tolist())
+            for k in range(boxes_cpu.shape[1]):
+                x0, y0, x1, y1 = boxes_cpu[b, k].tolist()
                 if (x1 - x0) < win or (y1 - y0) < win:
                     continue
                 recon_crop = output[b, y0:y1, x0:x1].unsqueeze(0)   # (1, h, w)
