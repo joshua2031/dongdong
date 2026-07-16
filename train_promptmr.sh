@@ -1,13 +1,13 @@
 python train.py \
   -b 1 \
   -e 50 \
-  -l 0.0001 \
+  -l 0.0002 \
   --lr-scheduler 'cosine' \
-  --min-lr 0.000005 \
+  --min-lr 0.00005 \
   --warmup-epochs 10 \
-  --warmup-start-lr 0.000005 \
+  --warmup-start-lr 0.00005 \
   --max-grad-norm 0.1 \
-  --weight-decay 0.01 \
+  --weight-decay 0.0001 \
   --accum-steps 2 \
   --num-workers 4 \
   -r 50 \
