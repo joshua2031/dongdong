@@ -85,7 +85,12 @@ class AugmentationPipeline:
             'flipv': cfg.aug_weight_flipv,
         }
         self.augmentation_strength = 0.0
-        self.rng = np.random.RandomState()
+        # Seed from the run seed so single-process training (num_workers==0, the
+        # default) is reproducible; seed_fix()/torch.manual_seed do NOT reach this
+        # standalone RandomState. For num_workers>0, load_data._seed_worker
+        # re-seeds this rng per worker (distinct streams). seed=None keeps the old
+        # nondeterministic behavior as an explicit escape hatch.
+        self.rng = np.random.RandomState(getattr(cfg, "seed", None))
 
     def set_augmentation_strength(self, p):
         self.augmentation_strength = p
@@ -264,6 +269,7 @@ def _aug_cfg_from_args(args):
         aug_strength=g("aug_strength", 0.55),
         aug_exp_decay=g("aug_exp_decay", 5.0),
         max_epochs=g("num_epochs", 50),
+        seed=g("seed", None),
         aug_weight_translation=g("aug_weight_translation", 1.0),
         aug_weight_rotation=g("aug_weight_rotation", 0.5),
         aug_weight_scaling=g("aug_weight_scaling", 1.0),
