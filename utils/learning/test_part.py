@@ -118,6 +118,17 @@ def load_model(args, device):
     model = build_model(args).to(device=device)
     model.load_state_dict(checkpoint["model"])
     model._accepts_bbox_mask = _accepts_bbox_mask(model)
+
+    # Inference-time speedup (identical output): compute sensitivity maps for all
+    # coils in one batched forward instead of a per-coil Python loop. The per-coil
+    # path exists to save memory during training backprop; at inference (no_grad)
+    # activations aren't retained, so batching is cheap and much faster — which
+    # matters because per-slice inference time is scored. If a very-high-coil
+    # volume OOMs, bound peak memory with e.g.
+    #   model.net.sens_net.sens_chunk = 8   # coils per forward
+    if hasattr(model, "compute_sens_per_coil"):
+        model.compute_sens_per_coil = False
+
     model.eval()
     return model
 

@@ -194,7 +194,11 @@ class NormPromptUnet(nn.Module):
         std = x.std(dim=1).view(b, 1, 1, 1)
 
         x = x.view(b, c, h, w)
-        return (x - mean) / std, mean, std
+        # +eps guards against std==0 (constant / all-zero slice, e.g. a clamped
+        # volume-edge adjacent slice), which would otherwise emit NaNs that
+        # propagate through the whole UNet and unnorm. eps is negligible vs real
+        # feature std, so trained-model behavior is unchanged.
+        return (x - mean) / (std + 1e-12), mean, std
 
     def unnorm(self, x: torch.Tensor, mean: torch.Tensor, std: torch.Tensor) -> torch.Tensor:
         return x * std + mean
@@ -473,20 +477,31 @@ class SensitivityModel(nn.Module):
         b, adj_coil, h, w, two = x.shape
         coil = adj_coil // self.num_adj_slices
         x = x.view(b, self.num_adj_slices, coil, h, w, two)
-        x = x / rss_complex(x, dim=2).unsqueeze(-1).unsqueeze(2)
+        # +eps guards true-background pixels where every coil of the sens map is
+        # ~0 (0/0 -> NaN). eps is negligible vs any real coil energy.
+        x = x / (rss_complex(x, dim=2) + 1e-12).unsqueeze(-1).unsqueeze(2)
 
         return x.view(b, adj_coil, h, w, two)
 
     def compute_sens(self, model: nn.Module, images: torch.Tensor, compute_per_coil: bool) -> torch.Tensor:
         bc = images.shape[0]  # batch_size * n_coils
+        # `step` = how many coil-images to push through the sens UNet per forward:
+        #   compute_per_coil=True -> 1  (max memory saving, slowest; training default)
+        #   else                  -> `sens_chunk` if set, otherwise all `bc` at once.
+        # All three are numerically identical (per-sample norm/attention, no
+        # cross-sample mixing); only the speed/peak-memory trade-off differs.
+        # Batching is much faster at inference where no_grad frees activations, so
+        # inference sets compute_per_coil=False (see test_part.load_model). If a
+        # very-high-coil volume OOMs, cap peak memory via `self.sens_chunk = K`.
         if compute_per_coil:
-            output = []
-            for i in range(bc):
-                output.append(model(images[i].unsqueeze(0))[0])
-            output = torch.cat(output, dim=0)
+            step = 1
         else:
-            output = model(images)[0]
-        return output
+            step = getattr(self, "sens_chunk", 0) or bc
+        step = max(1, min(int(step), bc))
+        if step >= bc:
+            return model(images)[0]
+        output = [model(images[i:i + step])[0] for i in range(0, bc, step)]
+        return torch.cat(output, dim=0)
 
     def forward(
         self,
