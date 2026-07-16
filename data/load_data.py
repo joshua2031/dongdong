@@ -1,6 +1,6 @@
 import h5py
 from data.transforms import DataTransform
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, ConcatDataset
 from pathlib import Path
 import numpy as np
 
@@ -129,16 +129,22 @@ def create_data_loaders(data_path, args, shuffle=False, isforward=False, augment
     # 2.5D adjacent slices only for PromptMR (VarNet stays single-slice).
     num_adj_slices = getattr(args, "pmr_adj_slices", 1) if getattr(args, "model", None) == "promptmr" else 1
 
-    # SliceData 객체 생성
-    # image_examples, kspace_examples 생성
-    data_storage = SliceData(
-        root=data_path,
-        transform=DataTransform(isforward, max_key_, augmentor=augmentor, num_adj_slices=num_adj_slices),
-        input_key=args.input_key,
-        target_key=target_key_,
-        forward = isforward,
-        num_adj_slices=num_adj_slices,
-    )
+    # SliceData 객체 생성 (image_examples, kspace_examples 생성).
+    # data_path may be a single root or a list of roots (e.g. train + val for
+    # --no-val); multiple roots are concatenated into one training set.
+    roots = list(data_path) if isinstance(data_path, (list, tuple)) else [data_path]
+    datasets = [
+        SliceData(
+            root=root,
+            transform=DataTransform(isforward, max_key_, augmentor=augmentor, num_adj_slices=num_adj_slices),
+            input_key=args.input_key,
+            target_key=target_key_,
+            forward=isforward,
+            num_adj_slices=num_adj_slices,
+        )
+        for root in roots
+    ]
+    data_storage = datasets[0] if len(datasets) == 1 else ConcatDataset(datasets)
 
     # Data loading할 때 __getitem__ 호출
     num_workers = int(getattr(args, "num_workers", 0))
@@ -164,10 +170,16 @@ def _seed_worker(worker_id):
     seed = torch.initial_seed() % (2 ** 32)  # torch gives each worker a distinct base seed
     np.random.seed(seed)
     info = torch.utils.data.get_worker_info()
-    if info is not None:
-        aug = getattr(getattr(info.dataset, "transform", None), "augmentor", None)
+    if info is None:
+        return
+    # Unwrap ConcatDataset (--no-val combines train+val) to reach the SliceData(s);
+    # all share one augmentor object, so re-seeding the first found is enough.
+    subsets = getattr(info.dataset, "datasets", [info.dataset])
+    for sub in subsets:
+        aug = getattr(getattr(sub, "transform", None), "augmentor", None)
         if aug is not None and getattr(aug, "pipeline", None) is not None:
             aug.pipeline.rng = np.random.RandomState(seed)
+            break
 
 
 

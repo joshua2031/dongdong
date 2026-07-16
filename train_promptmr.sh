@@ -10,6 +10,8 @@ python train.py \
   --weight-decay 0.0001 \
   --accum-steps 2 \
   --num-workers 4 \
+  --resume \
+  --no-val \
   -r 50 \
   -n 'promptmr_plus' \
   -t '../Data/train/' \
