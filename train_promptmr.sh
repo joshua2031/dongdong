@@ -3,11 +3,11 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 python train.py \
   -b 1 \
-  -e 50 \
+  -e 15 \
   -l 0.0002 \
   --lr-scheduler 'cosine' \
   --min-lr 0.00005 \
-  --warmup-epochs 5 \
+  --warmup-epochs 3 \
   --warmup-start-lr 0.00005 \
   --max-grad-norm 0.1 \
   --weight-decay 0.0001 \
@@ -20,12 +20,12 @@ python train.py \
   -t '../Data/train/' \
   -v '../Data/val/' \
   --model 'promptmr' \
-  --pmr-cascades 14 \
+  --pmr-cascades 10 \
   --pmr-adj-slices 3 \
-  --pmr-n-feat0 32 \
+  --pmr-n-feat0 48 \
   --pmr-n-history 0 \
   --pmr-n-buffer 4 \
-  --pmr-sens-n-feat0 16 \
+  --pmr-sens-n-feat0 24 \
   --pmr-sens-checkpoint \
   --use-checkpoint \
   --aug-on \
