@@ -104,9 +104,13 @@ class CompositeReconLoss(nn.Module):
             mask = self._erode(mask, 1)
             mask = self._dilate(mask, 15)
             mask = self._erode(mask, 14)
-            empty = mask.flatten(1).sum(dim=1) <= 0
-            if empty.any():
-                mask[empty] = 1.0
+            # NOTE: empty masks are left empty on purpose. The leaderboard metric
+            # (utils/common/metrics.ssim_full) returns None and skips a slice whose
+            # foreground mask is empty; filling it with 1.0 here would instead train
+            # SSIM over the whole background for that slice, diverging from scoring.
+            # Downstream _weighted_ssim_loss/_weighted_l1_loss already treat an
+            # all-zero mask as a 0 contribution (denom filter / clamp_min), so an
+            # empty mask correctly drops out of the loss.
         return mask[:, 0]
 
     def _match_mask(self, mask, target):
