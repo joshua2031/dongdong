@@ -325,8 +325,18 @@ def train(args):
         print(f'MRAugment: on (schedule={getattr(args, "aug_schedule", "exp")}, '
               f'strength={getattr(args, "aug_strength", 0.0)}, delay={getattr(args, "aug_delay", 0)})')
 
-    train_loader = create_data_loaders(data_path = args.data_path_train, args = args, shuffle=True, augmentor=augmentor)
-    val_loader = create_data_loaders(data_path = args.data_path_val, args = args)
+    if getattr(args, "no_val", False):
+        # Fold the val set into training (train + val) and disable validation.
+        # The val data is now training data, so it is augmented like the rest.
+        print("Validation DISABLED (--no-val): training on train + val combined.")
+        train_loader = create_data_loaders(
+            data_path=[args.data_path_train, args.data_path_val],
+            args=args, shuffle=True, augmentor=augmentor,
+        )
+        val_loader = None
+    else:
+        train_loader = create_data_loaders(data_path = args.data_path_train, args = args, shuffle=True, augmentor=augmentor)
+        val_loader = create_data_loaders(data_path = args.data_path_val, args = args)
 
     _run_epochs(
         args, model, optimizer, scheduler, loss_type,
@@ -345,43 +355,66 @@ def _run_epochs(args, model, optimizer, scheduler, loss_type,
             augmentor.set_epoch(epoch)  # drives the MRAugment probability schedule
 
         train_loss, train_time = train_epoch(args, epoch, model, train_loader, optimizer, loss_type)
-        val_loss, metric, reconstructions, targets, val_time = validate(args, model, val_loader, loss_type)
-        score = metric["score"]
-
-        val_loss_log = np.append(
-            val_loss_log,
-            np.array([[epoch, val_loss, metric["ssim_full"], metric["ssim_bbox"], score]]),
-            axis=0,
-        )
-        file_path = os.path.join(args.val_loss_dir, "val_loss_log")
-        np.save(file_path, val_loss_log)
-        print(f"loss file saved! {file_path}")
-
-        is_new_best = score > best_score
-        best_score = max(best_score, score)
-
         current_lr = optimizer.param_groups[0]['lr']
-        save_model(args, args.exp_dir, epoch + 1, model, optimizer, best_score, is_new_best, scheduler)
-        print(
-            f'Epoch = [{epoch:4d}/{args.num_epochs:4d}] TrainLoss = {train_loss:.4g} '
-            f'ValLoss = {val_loss:.4g} Score = {score:.4f} '
-            f'SSIM_full = {metric["ssim_full"]:.4f} SSIM_bbox = {metric["ssim_bbox"]:.4f} '
-            f'LR = {current_lr:.4g} TrainTime = {train_time:.1f}s ValTime = {val_time:.1f}s',
-        )
-        print(
-            f'  acc4: full={metric["full_acc4"]:.4f} bbox={metric["bbox_acc4"]:.4f} | '
-            f'acc8: full={metric["full_acc8"]:.4f} bbox={metric["bbox_acc8"]:.4f}'
-        )
-        if scheduler is not None:
-            scheduler.step()
 
-        if is_new_best:
-            print("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@NewRecord@@@@@@@@@@@@@@@@@@@@@@@@@@@@")
-            start = time.perf_counter()
-            save_reconstructions(reconstructions, args.val_dir, targets=targets)
-            print(
-                f'ForwardTime = {time.perf_counter() - start:.4f}s',
+        if val_loader is not None:
+            val_loss, metric, reconstructions, targets, val_time = validate(args, model, val_loader, loss_type)
+            score = metric["score"]
+
+            val_loss_log = np.append(
+                val_loss_log,
+                np.array([[epoch, val_loss, metric["ssim_full"], metric["ssim_bbox"], score]]),
+                axis=0,
             )
+            file_path = os.path.join(args.val_loss_dir, "val_loss_log")
+            np.save(file_path, val_loss_log)
+            print(f"loss file saved! {file_path}")
+
+            is_new_best = score > best_score
+            best_score = max(best_score, score)
+
+            save_model(args, args.exp_dir, epoch + 1, model, optimizer, best_score, is_new_best, scheduler)
+            print(
+                f'Epoch = [{epoch:4d}/{args.num_epochs:4d}] TrainLoss = {train_loss:.4g} '
+                f'ValLoss = {val_loss:.4g} Score = {score:.4f} '
+                f'SSIM_full = {metric["ssim_full"]:.4f} SSIM_bbox = {metric["ssim_bbox"]:.4f} '
+                f'LR = {current_lr:.4g} TrainTime = {train_time:.1f}s ValTime = {val_time:.1f}s',
+            )
+            print(
+                f'  acc4: full={metric["full_acc4"]:.4f} bbox={metric["bbox_acc4"]:.4f} | '
+                f'acc8: full={metric["full_acc8"]:.4f} bbox={metric["bbox_acc8"]:.4f}'
+            )
+            if scheduler is not None:
+                scheduler.step()
+
+            if is_new_best:
+                print("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@NewRecord@@@@@@@@@@@@@@@@@@@@@@@@@@@@")
+                start = time.perf_counter()
+                save_reconstructions(reconstructions, args.val_dir, targets=targets)
+                print(
+                    f'ForwardTime = {time.perf_counter() - start:.4f}s',
+                )
+        else:
+            # --no-val: no held-out set (val folded into training). There is no score
+            # to rank on, so keep best_model.pt == the latest completed epoch: a manual
+            # stop (Ctrl-C) at any point leaves the most recent weights ready for
+            # recon_eval, which loads best_model.pt. train loss is logged for monitoring.
+            val_loss_log = np.append(
+                val_loss_log,
+                np.array([[epoch, train_loss, np.nan, np.nan, np.nan]]),
+                axis=0,
+            )
+            file_path = os.path.join(args.val_loss_dir, "val_loss_log")
+            np.save(file_path, val_loss_log)
+
+            save_model(args, args.exp_dir, epoch + 1, model, optimizer, best_score, True, scheduler)
+            print(
+                f'Epoch = [{epoch:4d}/{args.num_epochs:4d}] TrainLoss = {train_loss:.4g} '
+                f'LR = {current_lr:.4g} TrainTime = {train_time:.1f}s '
+                f'(no-val: best_model.pt = this epoch)'
+            )
+            if scheduler is not None:
+                scheduler.step()
     except KeyboardInterrupt:
         print("\nKeyboardInterrupt — saving a resume checkpoint for the in-progress epoch...")
         # Save current (possibly mid-epoch) weights tagged with the current epoch so
