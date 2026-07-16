@@ -312,6 +312,7 @@ class PromptMR(nn.Module):
         n_buffer: int = 4,
         n_history: int = 0,
         use_sens_adj: bool = True,
+        sens_per_coil_ckpt: bool = False,
     ):
 
         super().__init__()
@@ -334,7 +335,8 @@ class PromptMR(nn.Module):
             no_use_ca=sens_no_use_ca if sens_no_use_ca is not None else no_use_ca,
             mask_center=mask_center,
             learnable_prompt=learnable_prompt,
-            use_sens_adj=use_sens_adj
+            use_sens_adj=use_sens_adj,
+            sens_per_coil_ckpt=sens_per_coil_ckpt,
         )
         # DC + denoiser in each cascade
         self.cascades = nn.ModuleList([
@@ -434,12 +436,16 @@ class SensitivityModel(nn.Module):
         mask_center: bool = True,
         learnable_prompt=False,
         use_sens_adj: bool = True,
+        sens_per_coil_ckpt: bool = False,
     ):
 
         super().__init__()
         self.mask_center = mask_center
         self.num_adj_slices = num_adj_slices
         self.use_sens_adj = use_sens_adj
+        # Read by compute_sens: gradient-checkpoint each coil/chunk so the backward
+        # recompute holds one chunk of sens activations at a time, not all coils.
+        self.sens_per_coil_ckpt = sens_per_coil_ckpt
         self.norm_unet = NormPromptUnet(in_chans=2 * self.num_adj_slices if use_sens_adj else 2,
                                         out_chans=2 * self.num_adj_slices if use_sens_adj else 2,
                                         n_feat0=n_feat0,
@@ -498,9 +504,27 @@ class SensitivityModel(nn.Module):
         else:
             step = getattr(self, "sens_chunk", 0) or bc
         step = max(1, min(int(step), bc))
-        if step >= bc:
+
+        # Per-chunk gradient checkpointing. WITHOUT it, the per-coil loop still
+        # materialises EVERY coil's UNet activations at once during the backward
+        # recompute (the outer sens_net checkpoint rebuilds the whole graph), so
+        # the per-coil memory win is lost exactly where the OOMs happen. Wrapping
+        # each chunk in its own checkpoint makes the backward recompute run one
+        # chunk at a time -> the sens-net backward peak drops from all coils to a
+        # single chunk. Gated on grad being enabled, so it's a no-op under no_grad
+        # inference and self-activates during the outer checkpoint's recompute.
+        ckpt = getattr(self, "sens_per_coil_ckpt", False) and torch.is_grad_enabled()
+        if step >= bc and not ckpt:
             return model(images)[0]
-        output = [model(images[i:i + step])[0] for i in range(0, bc, step)]
+        output = []
+        for i in range(0, bc, step):
+            chunk = images[i:i + step]
+            if ckpt:
+                out = torch.utils.checkpoint.checkpoint(
+                    lambda x: model(x)[0], chunk, use_reentrant=False)
+            else:
+                out = model(chunk)[0]
+            output.append(out)
         return torch.cat(output, dim=0)
 
     def forward(
@@ -608,6 +632,7 @@ def build_promptmr_model(args) -> PromptMRWrapper:
         n_buffer=n_buffer,
         n_history=getattr(args, "pmr_n_history", 0),
         use_sens_adj=True,
+        sens_per_coil_ckpt=getattr(args, "pmr_sens_checkpoint", False),
     )
     return PromptMRWrapper(
         net,

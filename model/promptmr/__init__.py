@@ -30,6 +30,10 @@ def add_model_args(parser):
                        help="Disable the adaptive-input soft-DC buffer")
     group.add_argument("--pmr-no-sens-per-coil", dest="pmr_no_sens_per_coil", action="store_true",
                        help="Disable per-coil sensitivity estimation (uses more VRAM)")
+    group.add_argument("--pmr-sens-checkpoint", dest="pmr_sens_checkpoint", action="store_true",
+                       help="Gradient-checkpoint each coil's sensitivity-map forward so the BACKWARD "
+                            "recompute holds one coil at a time (not all). Cuts the sens-net backward "
+                            "peak on small GPUs; slight recompute cost. Training-only, output-identical.")
     group.add_argument("--pmr-learnable-prompt", dest="pmr_learnable_prompt", action="store_true",
                        help="Make the prompt banks learnable (default: frozen random, as in the paper)")
 
