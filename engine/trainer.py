@@ -201,6 +201,25 @@ def save_model(args, exp_dir, epoch, model, optimizer, best_score, is_new_best, 
         shutil.copyfile(exp_dir / 'model.pt', exp_dir / 'best_model.pt')
 
 
+def load_weights_only(path, model, device):
+    """Initialise model WEIGHTS ONLY from a checkpoint (for --init-from fine-tuning).
+
+    Unlike load_checkpoint, this ignores optimizer/scheduler/epoch/best_score so the
+    run starts fresh (epoch 0, fresh LR schedule) but with the base model's learned
+    weights. strict=False tolerates minor base-vs-expert architecture differences
+    (e.g. a per-expert capacity change): matching layers load, the rest are reported.
+    """
+    checkpoint = torch.load(path, map_location=device, weights_only=False)
+    state = checkpoint['model'] if isinstance(checkpoint, dict) and 'model' in checkpoint else checkpoint
+    result = model.load_state_dict(state, strict=False)
+    missing = list(getattr(result, "missing_keys", []))
+    unexpected = list(getattr(result, "unexpected_keys", []))
+    print(f"--init-from: loaded weights from {path}; optimizer/scheduler/epoch start fresh.")
+    if missing or unexpected:
+        print(f"  {len(missing)} params kept at init, {len(unexpected)} checkpoint params ignored "
+              f"(expected only if the fine-tune architecture differs from the base).")
+
+
 def load_checkpoint(args, model, optimizer, scheduler, device, val_loss_log):
     """Restore model/optimizer/scheduler/epoch/best_score from checkpoints/model.pt."""
     ckpt_path = args.exp_dir / 'model.pt'
@@ -314,10 +333,19 @@ def train(args):
     # columns: epoch, composite val loss, SSIM_full, SSIM_bbox, final score
     val_loss_log = np.empty((0, 5))
 
-    if getattr(args, "resume", False):
+    ckpt_path = args.exp_dir / 'model.pt'
+    if getattr(args, "resume", False) and ckpt_path.exists():
+        # Continue an interrupted run: restores weights + optimizer + scheduler + epoch.
         start_epoch, best_score, val_loss_log = load_checkpoint(
             args, model, optimizer, scheduler, device, val_loss_log
         )
+    elif getattr(args, "init_from", None):
+        # Start a NEW run from a base checkpoint's WEIGHTS only (MoE fine-tuning):
+        # optimizer/scheduler/epoch stay fresh so the fine-tune gets its own (lower)
+        # LR schedule from epoch 0. --resume can be left on too: the first launch
+        # takes this branch, and any crash-restart takes the branch above (which
+        # keeps fine-tune progress instead of re-initialising from the base).
+        load_weights_only(args.init_from, model, device)
 
     from data.mri_augment import build_augmentor
     augmentor = build_augmentor(args)  # None unless --aug-on; MRAugment applies to train only

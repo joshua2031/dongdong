@@ -32,6 +32,7 @@ def parse():
     parser.add_argument('-v', '--data-path-val', type=Path, default='../Data/val/', help='Directory of validation data')
     parser.add_argument('--accum-steps', type=int, default=1, help='Number of micro-batches to accumulate before optimizer step')
     parser.add_argument('--resume', action='store_true', help='Resume training from checkpoints/model.pt if it exists')
+    parser.add_argument('--init-from', type=str, default=None, help='Checkpoint to initialise model WEIGHTS from (fresh optimizer/scheduler/epoch). For MoE fine-tuning off a base model. Ignored when --resume finds an existing checkpoint.')
     parser.add_argument('--no-val', action='store_true', help='Disable validation and fold the val set into training (train+val); best_model.pt is kept == the latest completed epoch')
     parser.add_argument('--max-grad-norm', type=float, default=1.0, help='Max grad norm for gradient clipping (0 disables)')
     parser.add_argument('--weight-decay', type=float, default=0.0, help='AdamW weight decay (e.g. 1e-2 for PromptMR)')
