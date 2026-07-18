@@ -1,3 +1,3 @@
 python recon_eval.py \
-  -n 'moee2evarnet' \
+  -n 'promptmr_plus' \
   -p '/root/Data/leaderboard'
