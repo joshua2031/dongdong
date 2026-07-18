@@ -30,7 +30,7 @@ python train.py \
   --use-checkpoint \
   --aug-on \
   --aug-schedule 'exp' \
-  --aug-strength 0.55 \
+  --aug-strength 0.4 \
   --aug-exp-decay 5.0 \
   --aug-delay 0 \
   --full-ssim-weight 1.0 \
