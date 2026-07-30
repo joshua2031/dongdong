@@ -16,7 +16,7 @@ python train.py \
   --resume \
   --no-val \
   -r 50 \
-  -n 'promptmr_plus' \
+  -n 'promptmr_base' \
   -t '../Data/train/' \
   -v '../Data/val/' \
   --model 'promptmr' \
@@ -28,11 +28,6 @@ python train.py \
   --pmr-sens-n-feat0 24 \
   --pmr-sens-checkpoint \
   --use-checkpoint \
-  --aug-on \
-  --aug-schedule 'exp' \
-  --aug-strength 0.4 \
-  --aug-exp-decay 5.0 \
-  --aug-delay 0 \
   --full-ssim-weight 1.0 \
   --bbox-ssim-weight 1.0 \
   --l1-weight 0.05 \
