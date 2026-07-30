@@ -88,6 +88,17 @@ def load_model(args, device):
             "acc4_chans",
             "acc8_cascade",
             "acc8_chans",
+            # Feature VarNet hyperparameters. The implementation is feature-only:
+            # no Feature-Image cascades and no block-wise attention.
+            "fv_cascades",
+            "fv_feature_chans",
+            "fv_unet_chans",
+            "fv_sens_chans",
+            "fv_pools",
+            "fv_sens_pools",
+            "fv_crop_size",
+            "fv_kspace_scale",
+            "fv_no_extra_conv",
             # PromptMR hyperparameters — MUST be restored from the checkpoint so the
             # fixed harness (recon_eval.py, whose argparse has no --pmr-* flags)
             # rebuilds the exact architecture that was trained. Missing these makes

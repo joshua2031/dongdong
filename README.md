@@ -66,6 +66,7 @@
 
 ## 3. Before you start
 * 본 baseline은 **MoE E2E-VarNet**입니다. undersampled kspace와 mask를 입력으로 받아 sensitivity map을 추정하고, acc4/acc8 expert cascade를 거쳐 복원 image를 출력합니다.
+* `feature_varnet` 모델도 등록되어 있습니다. 논문의 공유 5x5 encoder/decoder와 feature-space cascade만 사용하며, Feature-Image VarNet의 image cascade와 block-wise attention은 포함하지 않습니다.
 * phase1에서는 ```train.py```로 학습/검증을 진행합니다.
 * ```train.py```
    * train/validation을 진행하고 학습한 model의 결과를 result 폴더에 저장합니다.
@@ -96,6 +97,14 @@
 * `build_model(args)`가 반환하는 모델은 `forward(kspace, mask) -> reconstruction(B, H, W)` 인터페이스를 맞추면 됩니다.
 * 새 모델을 추가한 뒤 `model/registry.py`의 `MODEL_MODULES`에 이름과 module path를 등록하면 기존 `train.py`, `reconstruct.py`, `engine/trainer.py`, `engine/reconstructor.py`를 그대로 재사용할 수 있습니다.
 * 모델이 fastMRI 연산을 쓰면 루트의 `fastmri/` package를 공통으로 import하면 됩니다.
+
+### Feature VarNet
+
+```bash
+bash train_feature_varnet.sh
+```
+
+기본 구성은 feature cascade 12개, persistent feature channel 32개, cascade U-Net base channel 32개, sensitivity U-Net channel 8개입니다. `--use-checkpoint`로 학습 시 cascade activation을 재계산하며, attention 모듈은 구현에 존재하지 않습니다.
 
 ## 5. How to set?
 (python 3.12.9)

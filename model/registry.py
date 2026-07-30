@@ -3,6 +3,7 @@ from importlib import import_module
 
 MODEL_MODULES = {
     "e2e_varnet": "model.e2e_varnet",
+    "feature_varnet": "model.feature_varnet",
     "promptmr": "model.promptmr",
 }
 
