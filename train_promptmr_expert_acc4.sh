@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Fork the completed epoch-30 base with model + AdamW moments + scheduler, then
-# train only acc4 for epochs 30..49.  delay=29 makes exp MRAugment non-zero from
-# the first expert epoch (epoch 30), while retaining a gradual ramp.
+# train on all acc4 train+val data for epochs 30..49. delay=29 makes exp
+# MRAugment non-zero from the first expert epoch while retaining a gradual ramp.
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export PYTHONHASHSEED=430
 export CUBLAS_WORKSPACE_CONFIG=:4096:8
@@ -23,6 +23,7 @@ python train.py \
   --num-workers 4 \
   --seed 430 \
   --resume \
+  --no-val \
   --fork-from '../result/promptmr_c8f48s12_base/checkpoints/model.pt' \
   --fork-epoch 30 \
   -r 50 \

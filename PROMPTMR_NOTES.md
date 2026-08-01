@@ -64,10 +64,11 @@ bbox 좌표(`boxes`)는 **학습 loss에만** 흐르고 모델은 추론 때 bbo
 - **bbox-safe MRAugment** — 변환된 개별 box와 union mask를 bbox-SSIM/L1에 계속 사용. box가 최종
   384x384 밖으로 잘리거나 너무 작아지는 변환은 coil IFFT 전에 거부하여 잘못된 annotation과 불필요한
   FFT 비용을 함께 방지.
-- **epoch-30 PromptMR MoE** — `bash train_promptmr_moe.sh`는 acc4+acc8 shared base를 30epoch까지
-  학습한 뒤 model/AdamW/scheduler/epoch 전체 상태를 acc4와 acc8 run으로 복제한다. 각 expert는 해당
-  acceleration 데이터만으로 epoch 30~49를 bbox-safe MRAugment와 함께 학습한다. 마지막에는 두 best
-  checkpoint를 하나로 묶고, fixed evaluator에서 mask density로 해당 expert를 선택한다.
+- **epoch-30 PromptMR MoE** — `bash train_promptmr_moe.sh`는 train+val 전량의 acc4+acc8 shared base를
+  30epoch까지 학습한 뒤 model/AdamW/scheduler/epoch 전체 상태를 acc4와 acc8 run으로 복제한다. 각
+  expert는 해당 acceleration의 train+val 전량으로 epoch 30~49를 bbox-safe MRAugment와 함께 학습한다.
+  validation은 수행하지 않으며 각 단계의 `best_model.pt`는 latest completed epoch이다. 마지막에는 두
+  expert checkpoint를 하나로 묶고 fixed evaluator에서 mask density로 해당 expert를 선택한다.
 - **라이선스** — PromptMR+는 Rutgers 비상업 연구 라이선스. from-scratch 학습만 하고 사전학습 가중치 제출 금지.
   대회 규정이 외부 코드 허용하는지 확인.
 - **버그 수정** — upstream `main`의 `PromptMRBlock.forward` `self.n_buffer`(미정의)를 `self.model.n_buffer`로 고침.

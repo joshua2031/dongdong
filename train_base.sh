@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Shared base: train both accelerations through epoch 29, then stop cleanly at
-# completed epoch 30.  The LR scheduler deliberately keeps a 50-epoch horizon
-# so acc4/acc8 experts can fork the full state and continue epochs 30..49.
+# Shared base: fold train+val together for both accelerations, train through
+# epoch 29, then stop cleanly at completed epoch 30. The LR scheduler keeps a
+# 50-epoch horizon so acc4/acc8 experts can continue epochs 30..49.
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export PYTHONHASHSEED=430
 export CUBLAS_WORKSPACE_CONFIG=:4096:8
@@ -23,6 +23,7 @@ python train.py \
   --num-workers 4 \
   --seed 430 \
   --resume \
+  --no-val \
   -r 50 \
   -n 'promptmr_c8f48s12_base' \
   -t '../Data/train/' \

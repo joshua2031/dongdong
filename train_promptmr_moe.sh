@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# One-GPU sequential MoE workflow.  Re-running this script is safe: every phase
+# One-GPU sequential full-data MoE workflow. Re-running is safe: every phase
 # uses --resume, and a new expert uses --fork-from only until it has model.pt.
 bash train_base.sh
 bash train_promptmr_expert_acc4.sh
