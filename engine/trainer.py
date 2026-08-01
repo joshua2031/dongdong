@@ -103,6 +103,10 @@ def evaluate_metric(args, reconstructions, targets):
 def train_epoch(args, epoch, model, data_loader, optimizer, loss_type):
     model.train()
     device = next(model.parameters()).device
+    if device.type == "cuda":
+        # Report actual live/peak tensor allocation separately from PyTorch's
+        # cached reservation (the larger value shown by nvidia-smi as FB memory).
+        torch.cuda.reset_peak_memory_stats(device)
     start_epoch = start_iter = time.perf_counter()
     len_loader = len(data_loader)
     accum_steps = max(1, int(getattr(args, "accum_steps", 1)))
@@ -144,12 +148,22 @@ def train_epoch(args, epoch, model, data_loader, optimizer, loss_type):
 
         if iter % args.report_interval == 0:
             loss_value = loss.detach().item()
+            cuda_memory = ""
+            if device.type == "cuda":
+                gib = 1024 ** 3
+                cuda_memory = (
+                    f' CUDA = [alloc {torch.cuda.memory_allocated(device) / gib:.2f}GiB, '
+                    f'peak {torch.cuda.max_memory_allocated(device) / gib:.2f}GiB, '
+                    f'reserved {torch.cuda.memory_reserved(device) / gib:.2f}GiB, '
+                    f'peak_reserved {torch.cuda.max_memory_reserved(device) / gib:.2f}GiB]'
+                )
             print(
                 f'Epoch = [{epoch:3d}/{args.num_epochs:3d}] '
                 f'Iter = [{iter:4d}/{len(data_loader):4d}] '
                 f'Loss = {loss_value:.4g} '
                 f'Accum = [{(iter % accum_steps) + 1}/{group_size}] '
-                f'Time = {time.perf_counter() - start_iter:.4f}s',
+                f'Time = {time.perf_counter() - start_iter:.4f}s'
+                f'{cuda_memory}',
             )
             start_iter = time.perf_counter()
     total_loss = (total_loss / len_loader).item()
@@ -391,6 +405,22 @@ def train(args):
 
     model = build_model(args)
     model.to(device=device)
+    if getattr(args, "model", None) == "promptmr":
+        use_checkpoint = bool(getattr(args, "use_checkpoint", False))
+        outer_sens = use_checkpoint and not bool(
+            getattr(args, "pmr_no_sens_outer_checkpoint", False)
+        )
+        inner_sens = bool(getattr(args, "pmr_sens_checkpoint", False))
+        uncheckpoint_last = int(getattr(args, "pmr_uncheckpoint_last", 0))
+        num_cascades = int(getattr(args, "pmr_cascades", 8))
+        checkpointed_cascades = num_cascades - uncheckpoint_last if use_checkpoint else 0
+        print(
+            "PromptMR checkpoint policy: "
+            f"sens_outer={'on' if outer_sens else 'off'}, "
+            f"sens_chunk={'on' if inner_sens else 'off'}, "
+            f"cascades={checkpointed_cascades} checkpointed + "
+            f"{num_cascades - checkpointed_cascades} activation-saved"
+        )
 
     loss_type = CompositeReconLoss(
         full_ssim_weight=getattr(args, "full_ssim_weight", 1.0),

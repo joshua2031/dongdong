@@ -376,6 +376,8 @@ class PromptMR(nn.Module):
         num_low_frequencies: torch.Tensor,
         mask_type: Tuple[str] = ("cartesian",),
         use_checkpoint: bool = False,
+        checkpoint_sens_outer: bool = True,
+        uncheckpoint_last: int = 0,
         compute_sens_per_coil: bool = False,  # can further reduce the memory usage
         return_aux: bool = True,
     ) -> torch.Tensor:
@@ -385,11 +387,14 @@ class PromptMR(nn.Module):
             mask: (bs, 1, h, w) or (bs, nc, h, w) mask
             num_low_frequencies: (bs) number of low frequencies
             mask_type: (str) mask type
-            use_checkpoint: (bool) whether to use checkpoint for memory saving
+            use_checkpoint: (bool) whether to use checkpointing during training
+            checkpoint_sens_outer: (bool) checkpoint the whole sensitivity model
+            uncheckpoint_last: (int) number of final cascades whose internal
+                activations are retained instead of recomputed during backward
             compute_sens_per_coil: (bool) whether to compute sensitivity maps per coil for memory saving
         '''
 
-        if use_checkpoint:  # and self.training:
+        if use_checkpoint and checkpoint_sens_outer:
             sens_maps = torch.utils.checkpoint.checkpoint(
                 self.sens_net, masked_kspace, mask, num_low_frequencies, mask_type, compute_sens_per_coil,
                 use_reentrant=False)
@@ -401,8 +406,13 @@ class PromptMR(nn.Module):
         latent = img_zf.clone()
         history_feat = None
 
-        for cascade in self.cascades:
-            if use_checkpoint:  # and self.training:
+        # If VRAM permits, keeping the last few cascades' activations avoids one
+        # full PromptUnet recomputation per selected cascade.  Choose the LAST
+        # cascades so their saved activations are consumed/freed first in backward;
+        # uncheckpointing early cascades would keep them alive for longer.
+        checkpoint_count = max(0, len(self.cascades) - int(uncheckpoint_last))
+        for cascade_idx, cascade in enumerate(self.cascades):
+            if use_checkpoint and cascade_idx < checkpoint_count:
                 img_pred, latent, history_feat = torch.utils.checkpoint.checkpoint(
                     cascade, img_pred, img_zf, latent, mask, sens_maps, history_feat, use_reentrant=False)
             else:
@@ -514,14 +524,10 @@ class SensitivityModel(nn.Module):
             step = getattr(self, "sens_chunk", 0) or bc
         step = max(1, min(int(step), bc))
 
-        # Per-chunk gradient checkpointing. WITHOUT it, the per-coil loop still
-        # materialises EVERY coil's UNet activations at once during the backward
-        # recompute (the outer sens_net checkpoint rebuilds the whole graph), so
-        # the per-coil memory win is lost exactly where the OOMs happen. Wrapping
-        # each chunk in its own checkpoint makes the backward recompute run one
-        # chunk at a time -> the sens-net backward peak drops from all coils to a
-        # single chunk. Gated on grad being enabled, so it's a no-op under no_grad
-        # inference and self-activates during the outer checkpoint's recompute.
+        # Per-chunk gradient checkpointing keeps sensitivity activations bounded
+        # to one chunk during backward.  It works both by itself (the preferred
+        # low-memory/non-nested path) and inside the legacy whole-sensitivity
+        # checkpoint. Gated on grad being enabled, so inference is unaffected.
         ckpt = getattr(self, "sens_per_coil_ckpt", False) and torch.is_grad_enabled()
         if step >= bc and not ckpt:
             return model(images)[0]
@@ -570,10 +576,13 @@ class PromptMRWrapper(nn.Module):
     """
 
     def __init__(self, net: PromptMR, use_checkpoint: bool = False,
+                 checkpoint_sens_outer: bool = True, uncheckpoint_last: int = 0,
                  compute_sens_per_coil: bool = True, crop_size: int = 384):
         super().__init__()
         self.net = net
         self.use_checkpoint = use_checkpoint
+        self.checkpoint_sens_outer = checkpoint_sens_outer
+        self.uncheckpoint_last = uncheckpoint_last
         self.compute_sens_per_coil = compute_sens_per_coil
         self.crop_size = crop_size
 
@@ -590,6 +599,8 @@ class PromptMRWrapper(nn.Module):
             num_low_frequencies,
             mask_type=("cartesian",),
             use_checkpoint=self.use_checkpoint and self.training,
+            checkpoint_sens_outer=self.checkpoint_sens_outer,
+            uncheckpoint_last=self.uncheckpoint_last,
             compute_sens_per_coil=self.compute_sens_per_coil,
             return_aux=False,
         )
@@ -620,8 +631,16 @@ def build_promptmr_model(args) -> PromptMRWrapper:
         raise ValueError(f"--pmr-n-buffer must be >= 3 when adaptive input is on (got {n_buffer})")
     no_use_ca = not getattr(args, "pmr_use_ca", False)  # default: channel attention removed
 
+    num_cascades = int(getattr(args, "pmr_cascades", 8))
+    uncheckpoint_last = int(getattr(args, "pmr_uncheckpoint_last", 0))
+    if uncheckpoint_last < 0 or uncheckpoint_last > num_cascades:
+        raise ValueError(
+            f"--pmr-uncheckpoint-last must be between 0 and --pmr-cascades "
+            f"({num_cascades}), got {uncheckpoint_last}"
+        )
+
     net = PromptMR(
-        num_cascades=getattr(args, "pmr_cascades", 8),
+        num_cascades=num_cascades,
         num_adj_slices=getattr(args, "pmr_adj_slices", 3),
         n_feat0=n,
         feature_dim=_feature_dims(n),
@@ -651,5 +670,7 @@ def build_promptmr_model(args) -> PromptMRWrapper:
     return PromptMRWrapper(
         net,
         use_checkpoint=getattr(args, "use_checkpoint", False),
+        checkpoint_sens_outer=not getattr(args, "pmr_no_sens_outer_checkpoint", False),
+        uncheckpoint_last=uncheckpoint_last,
         compute_sens_per_coil=not getattr(args, "pmr_no_sens_per_coil", False),
     )

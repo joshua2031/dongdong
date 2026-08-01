@@ -33,6 +33,13 @@ Sensitivity U-Net 학습 chunk는 `--pmr-sens-chunk K`로 조정한다. `K=1`은
 C8/F48/S12 base는 `K=2`를 사용한다. inner checkpoint는 chunk 단위로 유지되며, leaderboard inference는
 이 값과 무관하게 기존처럼 모든 coil을 한 batch로 계산한다.
 
+현재 C8/F48/S12 학습은 sensitivity 전체를 다시 감싸는 중첩 checkpoint를
+`--pmr-no-sens-outer-checkpoint`로 끄고 `--pmr-sens-checkpoint`의 chunk 단위 checkpoint만 유지한다.
+또한 `--pmr-uncheckpoint-last 1`로 마지막 cascade의 내부 activation을 저장하여 해당 cascade의 backward
+재계산을 생략한다. 로그의 `CUDA=[alloc/peak/reserved/peak_reserved]`를 확인해 VRAM 여유가 충분할 때만
+`--pmr-uncheckpoint-last 2` 이상을 시험한다. 이 옵션들은 학습 그래프의 memory/compute trade-off만 바꾸며
+모델 parameter/state-dict와 leaderboard inference에는 영향을 주지 않는다.
+
 재현성은 seed 430, deterministic cuDNN/CUBLAS, epoch-seeded shuffle, `(epoch, file, slice)` 기반 MRAugment,
 Python/NumPy/PyTorch CPU+CUDA RNG checkpoint로 고정한다. Ctrl-C로 중단된 partial epoch는 폐기하고 마지막
 완료 epoch의 atomic `model.pt`에서 재시작하여 uninterrupted epoch-boundary 실행과 같은 순서를 유지한다.

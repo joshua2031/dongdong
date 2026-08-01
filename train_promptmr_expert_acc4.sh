@@ -46,6 +46,8 @@ python train.py \
   --pmr-sens-n-feat0 12 \
   --pmr-sens-chunk 2 \
   --pmr-sens-checkpoint \
+  --pmr-no-sens-outer-checkpoint \
+  --pmr-uncheckpoint-last 1 \
   --use-checkpoint \
   --full-ssim-weight 1.0 \
   --bbox-ssim-weight 1.0 \
