@@ -4,11 +4,17 @@ from types import SimpleNamespace
 import torch
 
 try:
-    from data.mri_augment import AugmentationPipeline, DataAugmentor, TransformParams
+    from data.mri_augment import (
+        AugmentationPipeline,
+        DataAugmentor,
+        TransformParams,
+        _aug_cfg_from_args,
+    )
 except (ImportError, RuntimeError) as exc:  # torchvision is installed on the GPU server
     AugmentationPipeline = None
     DataAugmentor = None
     TransformParams = None
+    _aug_cfg_from_args = None
     _IMPORT_ERROR = exc
 else:
     _IMPORT_ERROR = None
@@ -18,8 +24,8 @@ def _config():
     return SimpleNamespace(
         aug_on=True,
         aug_schedule="exp",
-        aug_delay=29,
-        aug_strength=0.55,
+        aug_delay=0,
+        aug_strength=0.5,
         aug_exp_decay=5.0,
         aug_bbox_retries=8,
         max_epochs=50,
@@ -106,6 +112,28 @@ class BBoxTransformTest(unittest.TestCase):
         augmentor._set_sample_rng(("knee_acc4_1.h5", 7))
         resumed = augmentor.pipeline.sample_transform(self.source_size)
         self.assertEqual(first, resumed)
+
+    def test_global_schedule_horizon_overrides_base_run_length(self):
+        cfg = _aug_cfg_from_args(SimpleNamespace(
+            num_epochs=30,
+            aug_schedule_epochs=50,
+        ))
+        self.assertEqual(cfg.max_epochs, 50)
+
+    def test_schedule_continues_across_epoch_30_fork(self):
+        cfg = _config()
+
+        base = DataAugmentor(cfg)
+        base.set_epoch(29)
+        p29 = base.schedule_p()
+
+        expert = DataAugmentor(cfg)
+        expert.set_epoch(30)
+        p30 = expert.schedule_p()
+
+        self.assertAlmostEqual(p29, 0.475694, places=5)
+        self.assertAlmostEqual(p30, 0.478329, places=5)
+        self.assertGreater(p30, p29)
 
 
 if __name__ == '__main__':

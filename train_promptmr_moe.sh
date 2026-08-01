@@ -8,6 +8,6 @@ bash train_promptmr_expert_acc4.sh
 bash train_promptmr_expert_acc8.sh
 
 python package_promptmr_moe.py \
-  --acc4-checkpoint '../result/promptmr_c8f48s12_acc4/checkpoints/best_model.pt' \
-  --acc8-checkpoint '../result/promptmr_c8f48s12_acc8/checkpoints/best_model.pt' \
-  --output '../result/promptmr_c8f48s12_moe/checkpoints/best_model.pt'
+  --acc4-checkpoint '../result/promptmr_c8f32s12_acc4/checkpoints/best_model.pt' \
+  --acc8-checkpoint '../result/promptmr_c8f32s12_acc8/checkpoints/best_model.pt' \
+  --output '../result/promptmr_c8f32s12_moe/checkpoints/best_model.pt'

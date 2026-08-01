@@ -50,6 +50,7 @@ def parse():
     # MRAugment (physics-based augmentation; applies to train only, needs fully-sampled k-space)
     parser.add_argument('--aug-on', action='store_true', help='Enable MRAugment')
     parser.add_argument('--aug-schedule', type=str, default='exp', choices=['constant', 'ramp', 'exp'], help='Augmentation probability schedule')
+    parser.add_argument('--aug-schedule-epochs', type=int, default=None, help='Global MRAugment schedule horizon, independent of --num-epochs')
     parser.add_argument('--aug-delay', type=int, default=0, help='Epochs at p=0 before augmentation ramps up')
     parser.add_argument('--aug-strength', type=float, default=0.55, help='Max augmentation probability p_max')
     parser.add_argument('--aug-exp-decay', type=float, default=5.0, help='Exp-schedule decay coefficient c')

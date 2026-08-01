@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Same epoch-30 full-state fork as acc4, using all acc8 train+val data.
+# Same epoch-30 8/32/12 full-state fork and global augmentation schedule as
+# acc4, using all acc8 train+val data.
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export PYTHONHASHSEED=430
 export CUBLAS_WORKSPACE_CONFIG=:4096:8
@@ -22,30 +23,31 @@ python train.py \
   --seed 430 \
   --resume \
   --no-val \
-  --fork-from '../result/promptmr_c8f48s12_base/checkpoints/model.pt' \
+  --fork-from '../result/promptmr_c8f32s12_base/checkpoints/model.pt' \
   --fork-epoch 30 \
   -r 50 \
-  -n 'promptmr_c8f48s12_acc8' \
+  -n 'promptmr_c8f32s12_acc8' \
   -t '../Data/train/' \
   -v '../Data/val/' \
   --data-acceleration 'acc8' \
   --aug-on \
   --aug-schedule 'exp' \
-  --aug-delay 29 \
-  --aug-strength 0.55 \
+  --aug-schedule-epochs 50 \
+  --aug-delay 0 \
+  --aug-strength 0.5 \
   --aug-exp-decay 5.0 \
   --aug-bbox-retries 8 \
   --model 'promptmr' \
   --pmr-cascades 8 \
   --pmr-adj-slices 3 \
-  --pmr-n-feat0 48 \
+  --pmr-n-feat0 32 \
   --pmr-n-history 0 \
   --pmr-n-buffer 4 \
   --pmr-sens-n-feat0 12 \
   --pmr-sens-chunk 2 \
   --pmr-sens-checkpoint \
   --pmr-no-sens-outer-checkpoint \
-  --pmr-uncheckpoint-last 1 \
+  --pmr-uncheckpoint-last 5 \
   --use-checkpoint \
   --full-ssim-weight 1.0 \
   --bbox-ssim-weight 1.0 \

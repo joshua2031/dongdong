@@ -25,7 +25,7 @@ Adaptations for this codebase:
 
 Reference schedule (exp): p(t<D)=0, else
     p(t) = p_max/(1-e^{-c}) * (1 - e^{-c (t-D)/(T-D)}),  c = aug_exp_decay.
-Knee defaults: p_max=0.55, c=5, D=0, T=num_epochs.
+Knee defaults: p_max=0.55, c=5, D=0, T=aug_schedule_epochs (or num_epochs).
 """
 
 from dataclasses import dataclass
@@ -471,7 +471,10 @@ def _aug_cfg_from_args(args):
         aug_strength=g("aug_strength", 0.55),
         aug_exp_decay=g("aug_exp_decay", 5.0),
         aug_bbox_retries=g("aug_bbox_retries", 8),
-        max_epochs=g("num_epochs", 50),
+        # A shared-base run may stop before its experts while both phases must
+        # follow one global augmentation curve (for example, T=50 with the base
+        # stopping at epoch 30). Fall back to the run length for older scripts.
+        max_epochs=g("aug_schedule_epochs", None) or g("num_epochs", 50),
         seed=g("seed", None),
         aug_weight_translation=g("aug_weight_translation", 1.0),
         aug_weight_rotation=g("aug_weight_rotation", 0.5),

@@ -474,7 +474,9 @@ def train(args):
     augmentor = build_augmentor(args)  # None unless --aug-on; MRAugment applies to train only
     if augmentor is not None:
         print(f'MRAugment: on (schedule={getattr(args, "aug_schedule", "exp")}, '
-              f'strength={getattr(args, "aug_strength", 0.0)}, delay={getattr(args, "aug_delay", 0)})')
+              f'strength={getattr(args, "aug_strength", 0.0)}, '
+              f'delay={getattr(args, "aug_delay", 0)}, '
+              f'horizon={getattr(args, "aug_schedule_epochs", None) or args.num_epochs})')
 
     if getattr(args, "no_val", False):
         # Fold the val set into training (train + val) and disable validation.
