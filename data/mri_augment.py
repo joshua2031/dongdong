@@ -12,10 +12,12 @@ Adaptations for this codebase:
   * ``rot90`` is disabled by default (``--aug-weight-rot90 0``): a 90 deg rotation
     transposes H/W, which breaks the fixed column mask (368 wide) and the fixed
     640x368 shape assumed downstream. All other transforms preserve shape.
-  * When a geometric transform actually fires, the per-slice bounding-box mask
-    can no longer be trusted (annotations are not warped), so the caller drops
-    the bbox loss term for that sample (bbox_mask set to zeros). Warping bbox
-    coordinates through the 640x368->384 crop is left as a future improvement.
+  * Bounding boxes are carried through the exact 640x368 image transform and
+    final 384x384 crop/pad.  Transform parameters are sampled and checked on
+    inexpensive per-box masks before the costly coil-image IFFT.  If every box
+    cannot be retained in full (or becomes too small for the 7x7 SSIM window),
+    a new transform is sampled; after a bounded number of failures the original
+    sample is returned unaugmented.
   * The scheduling epoch is stored in a shared tensor so DataLoader worker
     processes (fork) observe ``set_epoch`` updates from the main process.
 
@@ -24,6 +26,7 @@ Reference schedule (exp): p(t<D)=0, else
 Knee defaults: p_max=0.55, c=5, D=0, T=num_epochs.
 """
 
+from dataclasses import dataclass
 from math import exp
 from types import SimpleNamespace
 
@@ -33,6 +36,38 @@ import torch.nn.functional as F
 import torchvision.transforms.functional as TF
 
 from fastmri import fft2c, ifft2c, rss_complex
+
+
+_BBOX_SSIM_MIN_SIZE = 7
+
+
+@dataclass(frozen=True)
+class TransformParams:
+    """One sampled geometric transform, shared by images and annotations."""
+
+    fliph: bool = False
+    flipv: bool = False
+    rot90_k: int = 0
+    translation: tuple = (0, 0)
+    rotation: float = 0.0
+    scale: float = 1.0
+    shear: tuple = (0.0, 0.0)
+
+    @property
+    def applied(self):
+        return (
+            self.fliph
+            or self.flipv
+            or self.rot90_k != 0
+            or self.translation != (0, 0)
+            or self.rotation != 0.0
+            or self.scale != 1.0
+            or self.shear != (0.0, 0.0)
+        )
+
+    @property
+    def interpolating(self):
+        return self.rotation != 0.0 or self.scale != 1.0 or self.shear != (0.0, 0.0)
 
 
 def _complex_channel_first(x):
@@ -98,70 +133,189 @@ class AugmentationPipeline:
     def random_apply(self, name):
         return self.rng.uniform() < self.weight_dict[name] * self.augmentation_strength
 
-    def augment_image(self, im, max_output_size=None):
-        """Augment a complex image ``(C, H, W, 2)``. Returns ``(im, applied)``."""
-        applied = False
+    def sample_transform(self, image_shape):
+        """Sample parameters without touching the expensive coil-image tensor."""
+        h, w = int(image_shape[0]), int(image_shape[1])
+        fliph = self.random_apply('fliph')
+        flipv = self.random_apply('flipv')
+        rot90_k = int(self.rng.randint(1, 4)) if self.random_apply('rot90') else 0
+
+        # rot90 is disabled for this rectangular dataset.  Keep the dimensions
+        # correct nevertheless so the sampler remains internally consistent.
+        th, tw = (w, h) if rot90_k % 2 else (h, w)
+        if self.random_apply('translation'):
+            t_x = int(self.rng.uniform(
+                -self.cfg.aug_max_translation_x,
+                self.cfg.aug_max_translation_x,
+            ) * th)
+            t_y = int(self.rng.uniform(
+                -self.cfg.aug_max_translation_y,
+                self.cfg.aug_max_translation_y,
+            ) * tw)
+            translation = (t_x, t_y)
+        else:
+            translation = (0, 0)
+
+        rotation = float(self.rng.uniform(
+            -self.cfg.aug_max_rotation,
+            self.cfg.aug_max_rotation,
+        )) if self.random_apply('rotation') else 0.0
+        if self.random_apply('shearing'):
+            shear = (
+                float(self.rng.uniform(-self.cfg.aug_max_shearing_x, self.cfg.aug_max_shearing_x)),
+                float(self.rng.uniform(-self.cfg.aug_max_shearing_y, self.cfg.aug_max_shearing_y)),
+            )
+        else:
+            shear = (0.0, 0.0)
+        scale = float(self.rng.uniform(
+            1 - self.cfg.aug_max_scaling,
+            1 + self.cfg.aug_max_scaling,
+        )) if self.random_apply('scaling') else 1.0
+
+        return TransformParams(
+            fliph=fliph,
+            flipv=flipv,
+            rot90_k=rot90_k,
+            translation=translation,
+            rotation=rotation,
+            scale=scale,
+            shear=shear,
+        )
+
+    def augment_image(self, im, params, max_output_size=None):
+        """Apply already-sampled parameters to ``(C,H,W,2)`` complex images."""
         im = _complex_channel_first(im)  # (2, C, H, W)
 
-        # -------- pixel-preserving transforms --------
-        if self.random_apply('fliph'):
-            applied = True
+        if params.fliph:
             im = TF.hflip(im)
-        if self.random_apply('flipv'):
-            applied = True
+        if params.flipv:
             im = TF.vflip(im)
-        if self.random_apply('rot90'):  # disabled by default (breaks fixed shape)
-            applied = True
-            k = self.rng.randint(1, 4)
-            im = torch.rot90(im, k, dims=[-2, -1])
-        if self.random_apply('translation'):
-            applied = True
+        if params.rot90_k:
+            im = torch.rot90(im, params.rot90_k, dims=[-2, -1])
+        if params.translation != (0, 0):
             h, w = im.shape[-2:]
-            t_x = int(self.rng.uniform(-self.cfg.aug_max_translation_x, self.cfg.aug_max_translation_x) * h)
-            t_y = int(self.rng.uniform(-self.cfg.aug_max_translation_y, self.cfg.aug_max_translation_y) * w)
-            pad, top, left = self._get_translate_padding_and_crop(im, (t_x, t_y))
+            pad, top, left = self._get_translate_padding_and_crop(im, params.translation)
             im = TF.pad(im, padding=pad, padding_mode='reflect')
             im = TF.crop(im, top, left, h, w)
 
-        # -------- interpolating transforms (single combined affine) --------
-        interp = False
-        if self.random_apply('rotation'):
-            interp = True
-            applied = True
-            rot = self.rng.uniform(-self.cfg.aug_max_rotation, self.cfg.aug_max_rotation)
-        else:
-            rot = 0.
-        if self.random_apply('shearing'):
-            interp = True
-            applied = True
-            shear_x = self.rng.uniform(-self.cfg.aug_max_shearing_x, self.cfg.aug_max_shearing_x)
-            shear_y = self.rng.uniform(-self.cfg.aug_max_shearing_y, self.cfg.aug_max_shearing_y)
-        else:
-            shear_x, shear_y = 0., 0.
-        if self.random_apply('scaling'):
-            interp = True
-            applied = True
-            scale = self.rng.uniform(1 - self.cfg.aug_max_scaling, 1 + self.cfg.aug_max_scaling)
-        else:
-            scale = 1.
-
-        if interp:
+        if params.interpolating:
             h, w = im.shape[-2:]
-            pad = self._get_affine_padding_size(im, rot, scale, (shear_x, shear_y))
+            pad = self._get_affine_padding_size(im, params.rotation, params.scale, params.shear)
             im = TF.pad(im, padding=pad, padding_mode='reflect')
-            im = TF.affine(im,
-                           angle=rot,
-                           scale=scale,
-                           shear=(shear_x, shear_y),
-                           translate=[0, 0],
-                           interpolation=TF.InterpolationMode.BILINEAR)
+            im = TF.affine(
+                im,
+                angle=params.rotation,
+                scale=params.scale,
+                shear=params.shear,
+                translate=[0, 0],
+                interpolation=TF.InterpolationMode.BILINEAR,
+            )
             im = TF.center_crop(im, (h, w))
 
         if max_output_size is not None:
             im = im[..., :max_output_size[0], :max_output_size[1]]
 
-        im = _complex_channel_last(im)  # (C, H, W, 2)
-        return im, applied
+        return _complex_channel_last(im)  # (C, H, W, 2)
+
+    @staticmethod
+    def _target_box_masks(boxes, source_size, target_size):
+        """Lift 384-space boxes back to the pre-crop coil-image canvas.
+
+        ``_center_crop_pad`` maps 640x368 to 384x384 by cropping height and
+        padding width.  This function applies the exact inverse placement to a
+        separate binary mask for every valid box.  ``None`` means an annotation
+        intersects a padded-only target region and therefore cannot be warped
+        faithfully; the caller must keep the original, unaugmented sample.
+        """
+        valid = (boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1])
+        boxes = boxes[valid].to(dtype=torch.long, device='cpu')
+        if boxes.numel() == 0:
+            return torch.zeros((0, *source_size), dtype=torch.float32)
+
+        th, tw = int(target_size[0]), int(target_size[1])
+        target_masks = torch.zeros((boxes.shape[0], th, tw), dtype=torch.float32)
+        for i, (x0, y0, x1, y1) in enumerate(boxes.tolist()):
+            x0, x1 = max(0, x0), min(tw, x1)
+            y0, y1 = max(0, y0), min(th, y1)
+            if x1 <= x0 or y1 <= y0:
+                return None
+            target_masks[i, y0:y1, x0:x1] = 1.0
+
+        sh, sw = int(source_size[0]), int(source_size[1])
+        source_masks = torch.zeros((boxes.shape[0], sh, sw), dtype=torch.float32)
+        src_y = max((sh - th) // 2, 0)
+        src_x = max((sw - tw) // 2, 0)
+        tgt_y = max((th - sh) // 2, 0)
+        tgt_x = max((tw - sw) // 2, 0)
+        copy_h, copy_w = min(sh, th), min(sw, tw)
+        source_masks[:, src_y:src_y + copy_h, src_x:src_x + copy_w] = (
+            target_masks[:, tgt_y:tgt_y + copy_h, tgt_x:tgt_x + copy_w]
+        )
+
+        target_count = target_masks.flatten(1).sum(dim=1)
+        source_count = source_masks.flatten(1).sum(dim=1)
+        if not torch.equal(target_count, source_count):
+            return None
+        return source_masks
+
+    def transform_boxes(self, source_masks, params, target_size, output_rows):
+        """Warp box masks and reject any transform that crops annotation pixels."""
+        masks = source_masks
+        if params.fliph:
+            masks = TF.hflip(masks)
+        if params.flipv:
+            masks = TF.vflip(masks)
+        if params.rot90_k:
+            masks = torch.rot90(masks, params.rot90_k, dims=[-2, -1])
+
+        if params.translation != (0, 0):
+            h, w = masks.shape[-2:]
+            before = masks.flatten(1).sum(dim=1)
+            pad, top, left = self._get_translate_padding_and_crop(masks, params.translation)
+            masks = TF.pad(masks, padding=pad, fill=0, padding_mode='constant')
+            masks = TF.crop(masks, top, left, h, w)
+            if not torch.equal(before, masks.flatten(1).sum(dim=1)):
+                return None
+
+        if params.interpolating:
+            h, w = masks.shape[-2:]
+            pad = self._get_affine_padding_size(masks, params.rotation, params.scale, params.shear)
+            masks = TF.pad(masks, padding=pad, fill=0, padding_mode='constant')
+            masks = TF.affine(
+                masks,
+                angle=params.rotation,
+                scale=params.scale,
+                shear=params.shear,
+                translate=[0, 0],
+                interpolation=TF.InterpolationMode.NEAREST,
+                fill=0,
+            )
+            before = masks.flatten(1).sum(dim=1)
+            masks = TF.center_crop(masks, (h, w))
+            if not torch.equal(before, masks.flatten(1).sum(dim=1)):
+                return None
+
+        before = masks.flatten(1).sum(dim=1)
+        masks = _center_crop_pad(masks, int(target_size[0]), int(target_size[1]))
+        after = masks.flatten(1).sum(dim=1)
+        if (after <= 0).any() or not torch.equal(before, after):
+            return None
+
+        transformed = torch.zeros_like(output_rows, dtype=torch.float32, device='cpu')
+        for i in range(masks.shape[0]):
+            coords = torch.nonzero(masks[i] > 0.5, as_tuple=False)
+            if coords.numel() == 0:
+                return None
+            y0 = int(coords[:, 0].min().item())
+            y1 = int(coords[:, 0].max().item()) + 1
+            x0 = int(coords[:, 1].min().item())
+            x1 = int(coords[:, 1].max().item()) + 1
+            if (x1 - x0) < _BBOX_SSIM_MIN_SIZE or (y1 - y0) < _BBOX_SSIM_MIN_SIZE:
+                return None
+            transformed[i] = torch.tensor([x0, y0, x1, y1], dtype=torch.float32)
+
+        bbox_mask = (masks > 0.5).any(dim=0).to(dtype=torch.float32)
+        return bbox_mask, transformed
 
     @staticmethod
     def _get_affine_padding_size(im, angle, scale, shear):
@@ -230,25 +384,57 @@ class DataAugmentor:
         c = self.cfg.aug_exp_decay / (T - D)
         return p_max / (1 - exp(-(T - D) * c)) * (1 - exp(-(t - D) * c))
 
-    def __call__(self, kspace, num_adj_slices, target_size):
+    def __call__(self, kspace, num_adj_slices, target_size, bbox_mask=None, boxes=None):
         """Augment fully-sampled adjacent k-space ``(adj*coil, H, W, 2)``.
 
-        Returns ``(kspace_out, target_or_None, applied)``. ``target_or_None`` is a
+        Returns ``(kspace_out, target_or_None, applied, bbox_mask, boxes)``.
+        ``target_or_None`` is a
         regenerated ``(H0, W0)`` RSS target of the center slice when a transform
-        fired, else ``None`` (caller keeps the original target); ``applied`` tells
-        the caller whether to drop the bbox loss term for this sample.
+        fired, else ``None`` (caller keeps the original target).  When annotations
+        exist, augmentation is accepted only if every transformed box remains
+        intact and SSIM-valid inside the final target.
         """
         if not self.aug_on:
-            return kspace, None, False
+            return kspace, None, False, bbox_mask, boxes
         p = self.schedule_p()
         self.pipeline.set_augmentation_strength(p)
         if p <= 0.0:
-            return kspace, None, False
+            return kspace, None, False, bbox_mask, boxes
 
+        source_size = (int(kspace.shape[-3]), int(kspace.shape[-2]))
+        has_boxes = boxes is not None and bool(
+            ((boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1])).any()
+        )
+        source_masks = None
+        if has_boxes:
+            source_masks = self.pipeline._target_box_masks(boxes, source_size, target_size)
+            if source_masks is None:
+                return kspace, None, False, bbox_mask, boxes
+
+        params = None
+        transformed_bbox = (bbox_mask, boxes)
+        attempts = self.cfg.aug_bbox_retries if has_boxes else 1
+        for _ in range(max(1, attempts)):
+            candidate = self.pipeline.sample_transform(source_size)
+            if not candidate.applied:
+                # Preserve the original probability of receiving no augmentation.
+                return kspace, None, False, bbox_mask, boxes
+            if has_boxes:
+                result = self.pipeline.transform_boxes(source_masks, candidate, target_size, boxes)
+                if result is None:
+                    continue
+                transformed_bbox = result
+            params = candidate
+            break
+
+        if params is None:
+            # Every sampled transform would crop or invalidate at least one box.
+            return kspace, None, False, bbox_mask, boxes
+
+        # The expensive 45-channel FFT path runs exactly once, and only after
+        # transform selection plus bbox validation have succeeded.
         im = ifft2c(kspace)                      # (adj*coil, H, W, 2)
-        im, applied = self.pipeline.augment_image(im)
-        if not applied:
-            return kspace, None, False
+        im = self.pipeline.augment_image(im, params)
 
         kspace_out = fft2c(im)
         coil = im.shape[0] // num_adj_slices
@@ -256,7 +442,7 @@ class DataAugmentor:
         center_im = im[center * coil:(center + 1) * coil]   # (coil, H, W, 2)
         target = rss_complex(center_im)                     # (H, W)
         target = _center_crop_pad(target, target_size[0], target_size[1])
-        return kspace_out, target, True
+        return kspace_out, target, True, transformed_bbox[0], transformed_bbox[1]
 
 
 def _aug_cfg_from_args(args):
@@ -268,6 +454,7 @@ def _aug_cfg_from_args(args):
         aug_delay=g("aug_delay", 0),
         aug_strength=g("aug_strength", 0.55),
         aug_exp_decay=g("aug_exp_decay", 5.0),
+        aug_bbox_retries=g("aug_bbox_retries", 8),
         max_epochs=g("num_epochs", 50),
         seed=g("seed", None),
         aug_weight_translation=g("aug_weight_translation", 1.0),

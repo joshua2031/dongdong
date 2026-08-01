@@ -29,12 +29,19 @@ cascades 10 · adj 3 · **n_feat0 48** · n_history 0 · n_buffer 4(adaptive inp
 AdamW(wd 1e-2) · lr 1e-4 cosine+warmup10/50 · **grad-clip 0.01**(gradient explosion 방지) · accum 2 ·
 MRAugment exp(p_max 0.55, c 5, D 0).
 
+Sensitivity U-Net 학습 chunk는 `--pmr-sens-chunk K`로 조정한다. `K=1`은 기존 최저-memory 경로이고,
+C8/F48/S12 base는 `K=2`를 사용한다. inner checkpoint는 chunk 단위로 유지되며, leaderboard inference는
+이 값과 무관하게 기존처럼 모든 coil을 한 batch로 계산한다.
+
 > ⚠️ **메모리**: n_feat0 48 / sens 24는 공식 PromptMR+에 가까운 큰 설정이라 **8GB(1080)를 초과할 수 있음**.
 > 반드시 메모리 probe 먼저 하고, OOM이면 `--pmr-n-feat0`를 40/36/32로, 또는 `--pmr-cascades`를 낮춰 맞출 것.
 
 ## Loss (채점식 정렬)
 composite = full-SSIM(전경 마스크 가중, 채점식과 동일) + **bbox-SSIM(박스별 crop·단순평균·<7px skip = ssim_bbox 미분가능 복제)** + 작은 L1(bbox boost).
-bbox 좌표(`boxes`)는 **학습 loss에만** 흐르고 모델은 추론 때 bbox를 보지 않음. 증강이 적용된 슬라이스는 bbox 항 자동 비활성.
+bbox 좌표(`boxes`)는 **학습 loss에만** 흐르고 모델은 추론 때 bbox를 보지 않음. MRAugment는 각 box를
+640x368 coil-image 좌표로 올린 뒤 동일 변환과 최종 384x384 crop/pad를 적용한다. 모든 box가 온전히 남고
+7x7 SSIM window보다 클 때만 증강을 승인하며, 그렇지 않으면 다른 parameter를 제한 횟수만큼 시험한 뒤
+원본 sample을 사용한다.
 `--bbox-ssim-weight`로 annotated 희소(~10%) 보정 위해 상향 가능(현재 1.0).
 
 ## 반드시 서버에서 확인 (VERIFY)
@@ -50,10 +57,13 @@ bbox 좌표(`boxes`)는 **학습 loss에만** 흐르고 모델은 추론 때 bbo
 ## 알아둘 점 / 의도적 단순화
 - **채널어텐션 제거**(`no_use_ca`, 사용자 요청). `--pmr-use-ca`로 복원 가능(값싼 SE류라 1080에서도 OK).
 - **rot90 비활성**(MRAugment) — 90° 회전은 H/W를 바꿔 고정 컬럼마스크(368)와 충돌. 나머지 증강은 shape 보존.
-- **증강이 실제로 적용된 슬라이스는 bbox 항 비활성**(annotation 미변환). full-SSIM 항은 정상 학습.
-  bbox 좌표 warp는 향후 개선.
-- **단일 PromptMR+** (MoE 미적용). 안정화 후 acc4/acc8 cascade 스택 2개+공유 SME로 확장 가능
-  (단일 가중치를 warm-start로 복제).
+- **bbox-safe MRAugment** — 변환된 개별 box와 union mask를 bbox-SSIM/L1에 계속 사용. box가 최종
+  384x384 밖으로 잘리거나 너무 작아지는 변환은 coil IFFT 전에 거부하여 잘못된 annotation과 불필요한
+  FFT 비용을 함께 방지.
+- **epoch-30 PromptMR MoE** — `bash train_promptmr_moe.sh`는 acc4+acc8 shared base를 30epoch까지
+  학습한 뒤 model/AdamW/scheduler/epoch 전체 상태를 acc4와 acc8 run으로 복제한다. 각 expert는 해당
+  acceleration 데이터만으로 epoch 30~49를 bbox-safe MRAugment와 함께 학습한다. 마지막에는 두 best
+  checkpoint를 하나로 묶고, fixed evaluator에서 mask density로 해당 expert를 선택한다.
 - **라이선스** — PromptMR+는 Rutgers 비상업 연구 라이선스. from-scratch 학습만 하고 사전학습 가중치 제출 금지.
   대회 규정이 외부 코드 허용하는지 확인.
 - **버그 수정** — upstream `main`의 `PromptMRBlock.forward` `self.n_buffer`(미정의)를 `self.model.n_buffer`로 고침.

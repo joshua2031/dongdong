@@ -39,9 +39,9 @@ class DataTransform:
         except (TypeError, json.JSONDecodeError):
             return {}
 
-    def _bbox_mask(self, target, attrs, slice_idx):
+    def _bbox_mask(self, target, attrs, slice_idx, annotations=None):
         mask = torch.zeros_like(target, dtype=torch.float32)
-        annotations = self._parse_annotations(attrs)
+        annotations = self._parse_annotations(attrs) if annotations is None else annotations
         boxes = annotations.get(str(int(slice_idx)), [])
         height, width = target.shape[-2:]
 
@@ -55,14 +55,14 @@ class DataTransform:
 
         return mask
 
-    def _bbox_boxes(self, target, attrs, slice_idx):
+    def _bbox_boxes(self, target, attrs, slice_idx, annotations=None):
         """Per-box (x0,y0,x1,y1) coords, clamped exactly like the scorer's ssim_bbox.
 
         Returned as a fixed (MAX_BOXES, 4) tensor (zero-padded) so it collates; the
         loss skips zero/degenerate rows (< SSIM window) just like the metric.
         """
         boxes_t = torch.zeros((MAX_BOXES, 4), dtype=torch.float32)
-        annotations = self._parse_annotations(attrs)
+        annotations = self._parse_annotations(attrs) if annotations is None else annotations
         box_list = annotations.get(str(int(slice_idx)), [])
         height, width = target.shape[-2:]
         n = 0
@@ -83,8 +83,9 @@ class DataTransform:
         if not self.isforward:
             target = to_tensor(target)
             maximum = attrs[self.max_key]
-            bbox_mask = self._bbox_mask(target, attrs, slice)
-            boxes = self._bbox_boxes(target, attrs, slice)
+            annotations = self._parse_annotations(attrs)
+            bbox_mask = self._bbox_mask(target, attrs, slice, annotations)
+            boxes = self._bbox_boxes(target, attrs, slice, annotations)
         else:
             target = -1
             maximum = -1
@@ -98,13 +99,21 @@ class DataTransform:
         kspace = torch.stack((kspace.real, kspace.imag), dim=-1)
 
         # MRAugment (train only): augment fully-sampled k-space, regenerate the
-        # center-slice target, and drop the bbox term if a geometric transform fired.
+        # center-slice target, and carry every annotation through the same spatial
+        # transform.  If a valid final 384x384 bbox cannot be retained, the
+        # augmentor returns this sample unchanged.
         if (not self.isforward) and self.augmentor is not None:
-            kspace, aug_target, applied = self.augmentor(kspace, self.num_adj_slices, target.shape)
+            kspace, aug_target, applied, aug_bbox_mask, aug_boxes = self.augmentor(
+                kspace,
+                self.num_adj_slices,
+                target.shape,
+                bbox_mask=bbox_mask,
+                boxes=boxes,
+            )
             if applied:
                 target = aug_target
-                bbox_mask = torch.zeros_like(bbox_mask)
-                boxes = torch.zeros_like(boxes)  # annotations not warped -> drop bbox term
+                bbox_mask = aug_bbox_mask
+                boxes = aug_boxes
 
         # undersample with the fixed column mask -> mask (1, 1, W, 1)
         mask = torch.from_numpy(mask.reshape(1, 1, kspace.shape[-2], 1).astype(np.float32))

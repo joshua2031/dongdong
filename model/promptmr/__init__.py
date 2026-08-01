@@ -34,6 +34,9 @@ def add_model_args(parser):
                        help="Gradient-checkpoint each coil's sensitivity-map forward so the BACKWARD "
                             "recompute holds one coil at a time (not all). Cuts the sens-net backward "
                             "peak on small GPUs; slight recompute cost. Training-only, output-identical.")
+    group.add_argument("--pmr-sens-chunk", dest="pmr_sens_chunk", type=int, default=1,
+                       help="Number of coils processed together by the sensitivity U-Net during training "
+                            "(1=current lowest-memory path; try 2 for S12). Inference still batches all coils.")
     group.add_argument("--pmr-learnable-prompt", dest="pmr_learnable_prompt", action="store_true",
                        help="Make the prompt banks learnable (default: frozen random, as in the paper)")
 

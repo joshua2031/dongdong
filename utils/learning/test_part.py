@@ -9,6 +9,8 @@ import torch
 from common.utils import save_reconstructions
 from data.load_data import create_data_loaders
 from data.transforms import to_tensor
+from model.promptmr.moe import FORMAT as PROMPTMR_MOE_FORMAT
+from model.promptmr.moe import PromptMRAccelerationMoE
 from model.registry import build_model
 
 # ---------------------------------------------------------------------------
@@ -110,6 +112,7 @@ def load_model(args, device):
             "pmr_n_history",
             "pmr_n_buffer",
             "pmr_sens_n_feat0",
+            "pmr_sens_chunk",
             "pmr_use_ca",
             "pmr_no_adaptive_input",
             "pmr_no_sens_per_coil",
@@ -126,19 +129,24 @@ def load_model(args, device):
         args.moe_acc_threshold = 6.0
     args.use_checkpoint = False
 
-    model = build_model(args).to(device=device)
-    model.load_state_dict(checkpoint["model"])
-    model._accepts_bbox_mask = _accepts_bbox_mask(model)
+    def build_inference_model(state):
+        expert = build_model(args).to(device=device)
+        expert.load_state_dict(state)
+        # Inference-time speedup (identical output): no_grad allows sensitivity
+        # maps for all coils to be computed in one batched forward.
+        if hasattr(expert, "compute_sens_per_coil"):
+            expert.compute_sens_per_coil = False
+        return expert
 
-    # Inference-time speedup (identical output): compute sensitivity maps for all
-    # coils in one batched forward instead of a per-coil Python loop. The per-coil
-    # path exists to save memory during training backprop; at inference (no_grad)
-    # activations aren't retained, so batching is cheap and much faster — which
-    # matters because per-slice inference time is scored. If a very-high-coil
-    # volume OOMs, bound peak memory with e.g.
-    #   model.net.sens_net.sens_chunk = 8   # coils per forward
-    if hasattr(model, "compute_sens_per_coil"):
-        model.compute_sens_per_coil = False
+    if checkpoint.get("format") == PROMPTMR_MOE_FORMAT:
+        acc4_model = build_inference_model(checkpoint["acc4_model"])
+        acc8_model = build_inference_model(checkpoint["acc8_model"])
+        model = PromptMRAccelerationMoE(acc4_model, acc8_model)
+        print("Loaded PromptMR MoE: mask-routed acc4/acc8 experts")
+    else:
+        model = build_inference_model(checkpoint["model"])
+
+    model._accepts_bbox_mask = _accepts_bbox_mask(model)
 
     model.eval()
     return model
@@ -152,6 +160,7 @@ def prep_volume(image_path, kspace_path, device):
     with h5py.File(kspace_path, "r") as hf:
         kspace = hf["kspace"][:]
         mask = np.array(hf["mask"])
+    acceleration = float(mask.size / max(float(mask.sum()), 1.0))
 
     with h5py.File(image_path, "r") as hf:
         if "image_label" in hf:
@@ -167,6 +176,7 @@ def prep_volume(image_path, kspace_path, device):
         "bbox_masks": bbox_masks,
         "device": device,
         "num_slices": kspace.shape[0],
+        "acceleration": acceleration,
     }
 
 
@@ -199,7 +209,11 @@ def recon_slice(model, ctx, s):
     mask_t = torch.from_numpy(mask.reshape(1, 1, kspace.shape[-2], 1).astype(np.float32)).byte()
     mask_t = mask_t.unsqueeze(0).to(device=device)
 
-    if _accepts_bbox_mask(model):
+    if hasattr(model, "forward_acceleration"):
+        # Mask density was evaluated in prep_volume, outside the timed harness;
+        # avoid a per-slice GPU .item() synchronisation just to select an expert.
+        output = model.forward_acceleration(kspace, mask_t, ctx["acceleration"])
+    elif _accepts_bbox_mask(model):
         bbox_mask = torch.from_numpy(ctx["bbox_masks"][s]).unsqueeze(0).to(device=device)
         output = model(kspace, mask_t, bbox_mask)
     else:

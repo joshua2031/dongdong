@@ -91,7 +91,10 @@ class PromptUnet(nn.Module):
             history_feat = [None, None, None]
 
         history_feat3, history_feat2, history_feat1 = history_feat
-        current_feat = []
+        # History is disabled in the competition configuration.  Avoid cloning
+        # three large feature maps per cascade (and again during checkpoint
+        # recomputation) when those tensors can never be consumed.
+        current_feat = [] if self.n_history > 0 else None
 
         # 0. featue extraction
         x = self.feat_extract(x)
@@ -105,15 +108,18 @@ class PromptUnet(nn.Module):
         x = self.bottleneck(x)
 
         # 3. decoder
-        current_feat.append(x.clone())
+        if current_feat is not None:
+            current_feat.append(x.clone())
         dec_prompt3 = self.prompt_level3(x)
         x = self.dec_level3(x, dec_prompt3, self.skip_attn3(enc3), history_feat3)
 
-        current_feat.append(x.clone())
+        if current_feat is not None:
+            current_feat.append(x.clone())
         dec_prompt2 = self.prompt_level2(x)
         x = self.dec_level2(x, dec_prompt2, self.skip_attn2(enc2), history_feat2)
 
-        current_feat.append(x.clone())
+        if current_feat is not None:
+            current_feat.append(x.clone())
         dec_prompt1 = self.prompt_level1(x)
         x = self.dec_level1(x, dec_prompt1, self.skip_attn1(enc1), history_feat1)
 
@@ -371,6 +377,7 @@ class PromptMR(nn.Module):
         mask_type: Tuple[str] = ("cartesian",),
         use_checkpoint: bool = False,
         compute_sens_per_coil: bool = False,  # can further reduce the memory usage
+        return_aux: bool = True,
     ) -> torch.Tensor:
         '''
         Args:
@@ -406,16 +413,15 @@ class PromptMR(nn.Module):
         sens_maps = torch.chunk(sens_maps, self.num_adj_slices, dim=1)[self.center_slice]
         img_pred = rss(complex_abs(complex_mul(img_pred, sens_maps)), dim=1)
 
-        # prepare for additional output
-        img_zf = torch.chunk(masked_kspace, self.num_adj_slices, dim=1)[self.center_slice]
-        img_zf = rss(complex_abs(ifft2c(img_zf)), dim=1)
-        sens_maps = torch.view_as_complex(sens_maps)
-
-        return {
-            'img_pred': img_pred,
-            'img_zf': img_zf,
-            'sens_maps': sens_maps
-        }
+        result = {'img_pred': img_pred}
+        if return_aux:
+            # The upstream API exposes these diagnostics.  Training/reconstruction
+            # through PromptMRWrapper only consumes img_pred, so skip an otherwise
+            # unused 15-coil IFFT on that hot path.
+            img_zf = torch.chunk(masked_kspace, self.num_adj_slices, dim=1)[self.center_slice]
+            result['img_zf'] = rss(complex_abs(ifft2c(img_zf)), dim=1)
+            result['sens_maps'] = torch.view_as_complex(sens_maps)
+        return result
 
 
 class SensitivityModel(nn.Module):
@@ -492,7 +498,7 @@ class SensitivityModel(nn.Module):
     def compute_sens(self, model: nn.Module, images: torch.Tensor, compute_per_coil: bool) -> torch.Tensor:
         bc = images.shape[0]  # batch_size * n_coils
         # `step` = how many coil-images to push through the sens UNet per forward:
-        #   compute_per_coil=True -> 1  (max memory saving, slowest; training default)
+        #   compute_per_coil=True -> train_sens_chunk (1 by default; training path)
         #   else                  -> `sens_chunk` if set, otherwise all `bc` at once.
         # All three are numerically identical (per-sample norm/attention, no
         # cross-sample mixing); only the speed/peak-memory trade-off differs.
@@ -500,7 +506,10 @@ class SensitivityModel(nn.Module):
         # inference sets compute_per_coil=False (see test_part.load_model). If a
         # very-high-coil volume OOMs, cap peak memory via `self.sens_chunk = K`.
         if compute_per_coil:
-            step = 1
+            # Training-only speed/memory trade-off.  Chunking two or more coils
+            # reduces Python/kernel-launch overhead while the inner checkpoint
+            # still bounds backward activation memory to one chunk.
+            step = getattr(self, "train_sens_chunk", 1)
         else:
             step = getattr(self, "sens_chunk", 0) or bc
         step = max(1, min(int(step), bc))
@@ -582,6 +591,7 @@ class PromptMRWrapper(nn.Module):
             mask_type=("cartesian",),
             use_checkpoint=self.use_checkpoint and self.training,
             compute_sens_per_coil=self.compute_sens_per_coil,
+            return_aux=False,
         )
         img = out["img_pred"]  # (B, H, W) magnitude
         return center_crop(img, self.crop_size, self.crop_size)
@@ -634,6 +644,10 @@ def build_promptmr_model(args) -> PromptMRWrapper:
         use_sens_adj=True,
         sens_per_coil_ckpt=getattr(args, "pmr_sens_checkpoint", False),
     )
+    train_sens_chunk = int(getattr(args, "pmr_sens_chunk", 1))
+    if train_sens_chunk < 1:
+        raise ValueError(f"--pmr-sens-chunk must be at least 1 (got {train_sens_chunk})")
+    net.sens_net.train_sens_chunk = train_sens_chunk
     return PromptMRWrapper(
         net,
         use_checkpoint=getattr(args, "use_checkpoint", False),

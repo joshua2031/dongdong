@@ -7,11 +7,11 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 # encoder/decoder, and no block-wise attention.
 python train.py \
   -b 1 \
-  -e 20 \
+  -e 50 \
   -l 0.0002 \
   --lr-scheduler 'cosine' \
   --min-lr 0.00001 \
-  --warmup-epochs 2 \
+  --warmup-epochs 5 \
   --warmup-start-lr 0.00001 \
   --max-grad-norm 1.0 \
   --weight-decay 0.0001 \
@@ -19,7 +19,7 @@ python train.py \
   --num-workers 4 \
   --resume \
   -r 50 \
-  -n 'feature_varnet' \
+  -n 'feature_varnet_val50' \
   -t '../Data/train/' \
   -v '../Data/val/' \
   --model 'feature_varnet' \

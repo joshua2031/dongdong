@@ -37,7 +37,8 @@ import numpy as np
 # target_key: "image_label"
 # train/val: forward=False
 class SliceData(Dataset):
-    def __init__(self, root, transform, input_key, target_key, forward=False, num_adj_slices=1):
+    def __init__(self, root, transform, input_key, target_key, forward=False,
+                 num_adj_slices=1, acceleration='all'):
         self.transform = transform
         self.input_key = input_key
         self.target_key = target_key
@@ -46,11 +47,20 @@ class SliceData(Dataset):
         # The center slice's target/annotations are used; volume boundaries clamp-replicate.
         assert num_adj_slices % 2 == 1, "num_adj_slices must be odd"
         self.num_adj_slices = num_adj_slices
+        self.acceleration = acceleration
         self.image_examples = []
         self.kspace_examples = []
 
+        def selected(path):
+            return (
+                path.is_file()
+                and path.suffix == '.h5'
+                and (self.acceleration == 'all' or self.acceleration in path.name)
+            )
+
+        image_files = []
         if not forward:
-            image_files = list(Path(root / "image").iterdir())
+            image_files = [p for p in Path(root / "image").iterdir() if selected(p)]
             for fname in sorted(image_files):
                 num_slices = self._get_metadata(fname)
 
@@ -59,7 +69,7 @@ class SliceData(Dataset):
                     (fname, slice_ind) for slice_ind in range(num_slices)
                 ]
 
-        kspace_files = list(Path(root / "kspace").iterdir())
+        kspace_files = [p for p in Path(root / "kspace").iterdir() if selected(p)]
         for fname in sorted(kspace_files):
             num_slices = self._get_metadata(fname)
 
@@ -67,6 +77,20 @@ class SliceData(Dataset):
                 # (Path("Data/train/kspace/knee_acc4_1.h5"), 0)
                 (fname, slice_ind) for slice_ind in range(num_slices)
             ]
+
+        if not kspace_files:
+            raise FileNotFoundError(
+                f"No {self.acceleration} k-space H5 files found under {root / 'kspace'}"
+            )
+        if not forward:
+            image_names = {p.name for p in image_files}
+            kspace_names = {p.name for p in kspace_files}
+            if image_names != kspace_names:
+                raise ValueError(
+                    f"{root}: {self.acceleration} image/k-space filenames differ; "
+                    f"image_only={sorted(image_names - kspace_names)}, "
+                    f"kspace_only={sorted(kspace_names - image_names)}"
+                )
 
 
     def _get_metadata(self, fname):
@@ -141,6 +165,7 @@ def create_data_loaders(data_path, args, shuffle=False, isforward=False, augment
             target_key=target_key_,
             forward=isforward,
             num_adj_slices=num_adj_slices,
+            acceleration=getattr(args, "data_acceleration", "all"),
         )
         for root in roots
     ]

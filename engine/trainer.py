@@ -1,4 +1,5 @@
 import shutil
+import inspect
 import numpy as np
 import torch
 import time
@@ -16,6 +17,11 @@ from common.metrics import SSIM, foreground_mask, ssim_full, ssim_bbox
 from model.registry import build_model
 
 import os
+
+
+_CLIP_SUPPORTS_FOREACH = "foreach" in inspect.signature(
+    torch.nn.utils.clip_grad_norm_
+).parameters
 
 
 def _load_annotations(attrs):
@@ -76,6 +82,11 @@ def evaluate_metric(args, reconstructions, targets):
     def _macro(scores):
         a4 = scores["acc4"][0] / scores["acc4"][1] if scores["acc4"][1] > 0 else 0.0
         a8 = scores["acc8"][0] / scores["acc8"][1] if scores["acc8"][1] > 0 else 0.0
+        selected = getattr(args, "data_acceleration", "all")
+        if selected == "acc4":
+            return a4, a4, a8
+        if selected == "acc8":
+            return a8, a4, a8
         return (a4 + a8) / 2, a4, a8
 
     full_score, f4, f8 = _macro(full)
@@ -95,7 +106,10 @@ def train_epoch(args, epoch, model, data_loader, optimizer, loss_type):
     len_loader = len(data_loader)
     accum_steps = max(1, int(getattr(args, "accum_steps", 1)))
     max_grad_norm = float(getattr(args, "max_grad_norm", 0.0))
-    total_loss = 0.
+    # Keep the running loss on-device.  Calling loss.item() every iteration
+    # synchronizes the complete CUDA stream and prevents useful CPU/DataLoader
+    # overlap; only reporting and epoch completion need a host scalar.
+    total_loss = torch.zeros((), device=device)
     optimizer.zero_grad(set_to_none=True)
 
     for iter, data in enumerate(data_loader):
@@ -105,7 +119,9 @@ def train_epoch(args, epoch, model, data_loader, optimizer, loss_type):
         target = target.to(device=device, non_blocking=True)
         maximum = maximum.to(device=device, non_blocking=True)
         bbox_mask = bbox_mask.to(device=device, non_blocking=True)
-        boxes = boxes.to(device=device, non_blocking=True)
+        # Box coordinates are Python slice indices in CompositeReconLoss.  Keep
+        # them on CPU instead of copying to CUDA and immediately synchronizing
+        # them back to CPU inside the loss.
 
         output = model(kspace, mask)
         loss = loss_type(output, target, maximum, bbox_mask, boxes)
@@ -118,22 +134,24 @@ def train_epoch(args, epoch, model, data_loader, optimizer, loss_type):
         is_update_step = ((iter + 1) % accum_steps == 0) or (iter + 1 == len_loader)
         if is_update_step:
             if max_grad_norm > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+                clip_kwargs = {"foreach": True} if _CLIP_SUPPORTS_FOREACH else {}
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm, **clip_kwargs)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
 
-        total_loss += loss.item()
+        total_loss += loss.detach()
 
         if iter % args.report_interval == 0:
+            loss_value = loss.detach().item()
             print(
                 f'Epoch = [{epoch:3d}/{args.num_epochs:3d}] '
                 f'Iter = [{iter:4d}/{len(data_loader):4d}] '
-                f'Loss = {loss.item():.4g} '
+                f'Loss = {loss_value:.4g} '
                 f'Accum = [{(iter % accum_steps) + 1}/{group_size}] '
                 f'Time = {time.perf_counter() - start_iter:.4f}s',
             )
             start_iter = time.perf_counter()
-    total_loss = total_loss / len_loader
+    total_loss = (total_loss / len_loader).item()
     return total_loss, time.perf_counter() - start_epoch
 
 
@@ -154,7 +172,7 @@ def validate(args, model, data_loader, loss_type):
             target = target.to(device=device, non_blocking=True)
             maximum = maximum.to(device=device, non_blocking=True)
             bbox_mask = bbox_mask.to(device=device, non_blocking=True)
-            boxes = boxes.to(device=device, non_blocking=True)
+            # Keep boxes on CPU; the bbox loss consumes them as slice indices.
             output = model(kspace, mask)
             loss = loss_type(output, target, maximum, bbox_mask, boxes)
             total_loss += loss.item() * output.shape[0]
@@ -254,6 +272,39 @@ def load_checkpoint(args, model, optimizer, scheduler, device, val_loss_log):
     return start_epoch, best_score, val_loss_log
 
 
+def load_fork_checkpoint(path, model, optimizer, scheduler, device, expected_epoch=None):
+    """Fork a new expert with the base model's full training state.
+
+    Unlike ``--init-from``, this preserves the optimizer moments, scheduler
+    position, and completed epoch.  Validation history/best score are reset so
+    each acceleration expert selects its own best checkpoint in its new result
+    directory.
+    """
+    checkpoint = torch.load(path, map_location=device, weights_only=False)
+    required = ("model", "optimizer", "epoch")
+    missing = [key for key in required if key not in checkpoint]
+    if missing:
+        raise ValueError(f"--fork-from checkpoint is missing required keys: {missing}")
+    if scheduler is not None and "scheduler" not in checkpoint:
+        raise ValueError("--fork-from checkpoint has no scheduler state")
+
+    model.load_state_dict(checkpoint["model"])
+    optimizer.load_state_dict(checkpoint["optimizer"])
+    if scheduler is not None:
+        scheduler.load_state_dict(checkpoint["scheduler"])
+    start_epoch = int(checkpoint["epoch"])
+    if expected_epoch is not None and start_epoch != int(expected_epoch):
+        raise ValueError(
+            f"--fork-from expected completed epoch {expected_epoch}, "
+            f"but checkpoint contains epoch {start_epoch}"
+        )
+    print(
+        f"Forked full training state from {path}: start_epoch={start_epoch}, "
+        "optimizer/scheduler preserved; expert best score reset."
+    )
+    return start_epoch
+
+
 def build_scheduler(args, optimizer):
     scheduler_name = getattr(args, "lr_scheduler", "none")
     if scheduler_name == "none":
@@ -261,8 +312,12 @@ def build_scheduler(args, optimizer):
     if scheduler_name == "cosine":
         min_lr = getattr(args, "min_lr", 1e-6)
         warmup_epochs = int(getattr(args, "warmup_epochs", 0))
-        warmup_epochs = max(0, min(warmup_epochs, args.num_epochs - 1))
-        cosine_epochs = max(1, args.num_epochs - warmup_epochs)
+        schedule_epochs = getattr(args, "lr_scheduler_epochs", None)
+        schedule_epochs = args.num_epochs if schedule_epochs is None else int(schedule_epochs)
+        if schedule_epochs < 1:
+            raise ValueError("--lr-scheduler-epochs must be at least 1")
+        warmup_epochs = max(0, min(warmup_epochs, schedule_epochs - 1))
+        cosine_epochs = max(1, schedule_epochs - warmup_epochs)
         cosine = torch.optim.lr_scheduler.CosineAnnealingLR(
             optimizer,
             T_max=cosine_epochs,
@@ -324,7 +379,8 @@ def train(args):
         print(
             f'LR scheduler: {args.lr_scheduler} '
             f'(base_lr={args.lr:g}, min_lr={args.min_lr:g}, '
-            f'warmup_epochs={getattr(args, "warmup_epochs", 0)})'
+            f'warmup_epochs={getattr(args, "warmup_epochs", 0)}, '
+            f'horizon={getattr(args, "lr_scheduler_epochs", None) or args.num_epochs})'
         )
 
     best_score = float("-inf")
@@ -339,6 +395,16 @@ def train(args):
         start_epoch, best_score, val_loss_log = load_checkpoint(
             args, model, optimizer, scheduler, device, val_loss_log
         )
+    elif getattr(args, "fork_from", None):
+        # First launch of an acceleration expert: preserve the base model's full
+        # training state.  A later restart finds the expert's local model.pt and
+        # therefore takes the --resume branch above.
+        start_epoch = load_fork_checkpoint(
+            args.fork_from, model, optimizer, scheduler, device,
+            expected_epoch=getattr(args, "fork_epoch", None),
+        )
+        best_score = float("-inf")
+        val_loss_log = np.empty((0, 5))
     elif getattr(args, "init_from", None):
         # Start a NEW run from a base checkpoint's WEIGHTS only (MoE fine-tuning):
         # optimizer/scheduler/epoch stay fresh so the fine-tune gets its own (lower)
@@ -365,6 +431,12 @@ def train(args):
     else:
         train_loader = create_data_loaders(data_path = args.data_path_train, args = args, shuffle=True, augmentor=augmentor)
         val_loader = create_data_loaders(data_path = args.data_path_val, args = args)
+
+    print(
+        f'Data acceleration: {getattr(args, "data_acceleration", "all")} | '
+        f'train slices={len(train_loader.dataset)} | '
+        f'val slices={len(val_loader.dataset) if val_loader is not None else 0}'
+    )
 
     _run_epochs(
         args, model, optimizer, scheduler, loss_type,
@@ -401,6 +473,10 @@ def _run_epochs(args, model, optimizer, scheduler, loss_type,
             is_new_best = score > best_score
             best_score = max(best_score, score)
 
+            # Advance the schedule before serialising so a resumed/forked run
+            # starts the next epoch at exactly the same LR as uninterrupted training.
+            if scheduler is not None:
+                scheduler.step()
             save_model(args, args.exp_dir, epoch + 1, model, optimizer, best_score, is_new_best, scheduler)
             print(
                 f'Epoch = [{epoch:4d}/{args.num_epochs:4d}] TrainLoss = {train_loss:.4g} '
@@ -412,9 +488,6 @@ def _run_epochs(args, model, optimizer, scheduler, loss_type,
                 f'  acc4: full={metric["full_acc4"]:.4f} bbox={metric["bbox_acc4"]:.4f} | '
                 f'acc8: full={metric["full_acc8"]:.4f} bbox={metric["bbox_acc8"]:.4f}'
             )
-            if scheduler is not None:
-                scheduler.step()
-
             if is_new_best:
                 print("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@NewRecord@@@@@@@@@@@@@@@@@@@@@@@@@@@@")
                 start = time.perf_counter()
@@ -435,17 +508,20 @@ def _run_epochs(args, model, optimizer, scheduler, loss_type,
             file_path = os.path.join(args.val_loss_dir, "val_loss_log")
             np.save(file_path, val_loss_log)
 
+            if scheduler is not None:
+                scheduler.step()
             save_model(args, args.exp_dir, epoch + 1, model, optimizer, best_score, True, scheduler)
             print(
                 f'Epoch = [{epoch:4d}/{args.num_epochs:4d}] TrainLoss = {train_loss:.4g} '
                 f'LR = {current_lr:.4g} TrainTime = {train_time:.1f}s '
                 f'(no-val: best_model.pt = this epoch)'
             )
-            if scheduler is not None:
-                scheduler.step()
     except KeyboardInterrupt:
         print("\nKeyboardInterrupt — saving a resume checkpoint for the in-progress epoch...")
         # Save current (possibly mid-epoch) weights tagged with the current epoch so
         # --resume re-runs this epoch from the start. best_model.pt is left untouched.
         save_model(args, args.exp_dir, epoch, model, optimizer, best_score, False, scheduler)
         print(f"Saved model.pt at epoch {epoch}. Re-run training with --resume to continue.")
+        # Propagate SIGINT as a non-zero exit so the one-GPU master workflow does
+        # not continue into an expert/package phase from an incomplete checkpoint.
+        raise
