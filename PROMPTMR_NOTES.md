@@ -33,6 +33,10 @@ Sensitivity U-Net 학습 chunk는 `--pmr-sens-chunk K`로 조정한다. `K=1`은
 C8/F48/S12 base는 `K=2`를 사용한다. inner checkpoint는 chunk 단위로 유지되며, leaderboard inference는
 이 값과 무관하게 기존처럼 모든 coil을 한 batch로 계산한다.
 
+재현성은 seed 430, deterministic cuDNN/CUBLAS, epoch-seeded shuffle, `(epoch, file, slice)` 기반 MRAugment,
+Python/NumPy/PyTorch CPU+CUDA RNG checkpoint로 고정한다. Ctrl-C로 중단된 partial epoch는 폐기하고 마지막
+완료 epoch의 atomic `model.pt`에서 재시작하여 uninterrupted epoch-boundary 실행과 같은 순서를 유지한다.
+
 > ⚠️ **메모리**: n_feat0 48 / sens 24는 공식 PromptMR+에 가까운 큰 설정이라 **8GB(1080)를 초과할 수 있음**.
 > 반드시 메모리 probe 먼저 하고, OOM이면 `--pmr-n-feat0`를 40/36/32로, 또는 `--pmr-cascades`를 낮춰 맞출 것.
 

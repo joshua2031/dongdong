@@ -4,9 +4,10 @@ from types import SimpleNamespace
 import torch
 
 try:
-    from data.mri_augment import AugmentationPipeline, TransformParams
+    from data.mri_augment import AugmentationPipeline, DataAugmentor, TransformParams
 except (ImportError, RuntimeError) as exc:  # torchvision is installed on the GPU server
     AugmentationPipeline = None
+    DataAugmentor = None
     TransformParams = None
     _IMPORT_ERROR = exc
 else:
@@ -15,6 +16,13 @@ else:
 
 def _config():
     return SimpleNamespace(
+        aug_on=True,
+        aug_schedule="exp",
+        aug_delay=29,
+        aug_strength=0.55,
+        aug_exp_decay=5.0,
+        aug_bbox_retries=8,
+        max_epochs=50,
         aug_weight_translation=1.0,
         aug_weight_rotation=0.5,
         aug_weight_scaling=1.0,
@@ -88,6 +96,16 @@ class BBoxTransformTest(unittest.TestCase):
         x0, y0, x1, y1 = boxes[0].tolist()
         self.assertTrue(0 <= x0 < x1 <= 384)
         self.assertTrue(0 <= y0 < y1 <= 384)
+
+    def test_sample_epoch_rng_is_restart_stable(self):
+        augmentor = DataAugmentor(_config())
+        augmentor.set_epoch(30)
+        augmentor._set_sample_rng(("knee_acc4_1.h5", 7))
+        first = augmentor.pipeline.sample_transform(self.source_size)
+        augmentor.pipeline.rng.uniform(size=100)  # disturb mutable worker history
+        augmentor._set_sample_rng(("knee_acc4_1.h5", 7))
+        resumed = augmentor.pipeline.sample_transform(self.source_size)
+        self.assertEqual(first, resumed)
 
 
 if __name__ == '__main__':

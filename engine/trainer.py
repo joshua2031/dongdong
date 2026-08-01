@@ -14,6 +14,7 @@ from data.load_data import create_data_loaders
 from common.utils import save_reconstructions
 from common.loss_function import CompositeReconLoss
 from common.metrics import SSIM, foreground_mask, ssim_full, ssim_bbox
+from common.reproducibility import capture_rng_state, restore_rng_state
 from model.registry import build_model
 
 import os
@@ -206,17 +207,33 @@ def save_model(args, exp_dir, epoch, model, optimizer, best_score, is_new_best, 
         'optimizer': optimizer.state_dict(),
         'best_score': best_score,
         'best_val_loss': best_score,  # backward-compat: reconstructor/test_part read this key
-        'exp_dir': exp_dir
+        'exp_dir': exp_dir,
+        'rng_state': capture_rng_state(),
     }
     if scheduler is not None:
         checkpoint['scheduler'] = scheduler.state_dict()
 
-    torch.save(
-        checkpoint,
-        f=exp_dir / 'model.pt'
-    )
+    # Atomic replacement keeps the previous completed checkpoint intact if the
+    # process is interrupted while serialising a large model/optimizer state.
+    model_path = exp_dir / 'model.pt'
+    model_tmp = exp_dir / 'model.pt.tmp'
+    torch.save(checkpoint, f=model_tmp)
+    os.replace(model_tmp, model_path)
     if is_new_best:
-        shutil.copyfile(exp_dir / 'model.pt', exp_dir / 'best_model.pt')
+        best_path = exp_dir / 'best_model.pt'
+        best_tmp = exp_dir / 'best_model.pt.tmp'
+        shutil.copyfile(model_path, best_tmp)
+        os.replace(best_tmp, best_path)
+
+
+def save_val_log(args, val_loss_log):
+    """Atomically store the epoch log so interruption cannot corrupt resume."""
+    final_path = Path(args.val_loss_dir) / "val_loss_log.npy"
+    tmp_path = Path(args.val_loss_dir) / "val_loss_log.npy.tmp"
+    with open(tmp_path, "wb") as handle:
+        np.save(handle, val_loss_log)
+    os.replace(tmp_path, final_path)
+    return final_path.with_suffix("")
 
 
 def load_weights_only(path, model, device):
@@ -251,6 +268,11 @@ def load_checkpoint(args, model, optimizer, scheduler, device, val_loss_log):
         optimizer.load_state_dict(checkpoint['optimizer'])
     if scheduler is not None and 'scheduler' in checkpoint:
         scheduler.load_state_dict(checkpoint['scheduler'])
+    if restore_rng_state(checkpoint.get('rng_state')):
+        print("Restored Python/NumPy/PyTorch CPU+CUDA RNG state.")
+    else:
+        print("[WARNING] Checkpoint has no RNG state; resume remains deterministic by epoch/sample, "
+              "but stochastic model operations may not exactly match uninterrupted training.")
 
     start_epoch = int(checkpoint.get('epoch', 0))
     best_score = checkpoint.get('best_score', float("-inf"))
@@ -292,6 +314,11 @@ def load_fork_checkpoint(path, model, optimizer, scheduler, device, expected_epo
     optimizer.load_state_dict(checkpoint["optimizer"])
     if scheduler is not None:
         scheduler.load_state_dict(checkpoint["scheduler"])
+    if restore_rng_state(checkpoint.get("rng_state")):
+        print("Restored base Python/NumPy/PyTorch CPU+CUDA RNG state for expert fork.")
+    else:
+        print("[WARNING] Base checkpoint has no RNG state; expert data/augmentation remain "
+              "deterministic, but stochastic model operations may differ.")
     start_epoch = int(checkpoint["epoch"])
     if expected_epoch is not None and start_epoch != int(expected_epoch):
         raise ValueError(
@@ -453,6 +480,8 @@ def _run_epochs(args, model, optimizer, scheduler, loss_type,
 
         if augmentor is not None:
             augmentor.set_epoch(epoch)  # drives the MRAugment probability schedule
+        if hasattr(train_loader.sampler, "set_epoch"):
+            train_loader.sampler.set_epoch(epoch)
 
         train_loss, train_time = train_epoch(args, epoch, model, train_loader, optimizer, loss_type)
         current_lr = optimizer.param_groups[0]['lr']
@@ -466,8 +495,7 @@ def _run_epochs(args, model, optimizer, scheduler, loss_type,
                 np.array([[epoch, val_loss, metric["ssim_full"], metric["ssim_bbox"], score]]),
                 axis=0,
             )
-            file_path = os.path.join(args.val_loss_dir, "val_loss_log")
-            np.save(file_path, val_loss_log)
+            file_path = save_val_log(args, val_loss_log)
             print(f"loss file saved! {file_path}")
 
             is_new_best = score > best_score
@@ -505,8 +533,7 @@ def _run_epochs(args, model, optimizer, scheduler, loss_type,
                 np.array([[epoch, train_loss, np.nan, np.nan, np.nan]]),
                 axis=0,
             )
-            file_path = os.path.join(args.val_loss_dir, "val_loss_log")
-            np.save(file_path, val_loss_log)
+            save_val_log(args, val_loss_log)
 
             if scheduler is not None:
                 scheduler.step()
@@ -517,11 +544,15 @@ def _run_epochs(args, model, optimizer, scheduler, loss_type,
                 f'(no-val: best_model.pt = this epoch)'
             )
     except KeyboardInterrupt:
-        print("\nKeyboardInterrupt — saving a resume checkpoint for the in-progress epoch...")
-        # Save current (possibly mid-epoch) weights tagged with the current epoch so
-        # --resume re-runs this epoch from the start. best_model.pt is left untouched.
-        save_model(args, args.exp_dir, epoch, model, optimizer, best_score, False, scheduler)
-        print(f"Saved model.pt at epoch {epoch}. Re-run training with --resume to continue.")
+        print("\nKeyboardInterrupt — discarding the partial epoch for reproducible resume.")
+        # model.pt already represents the last COMPLETED epoch. Overwriting it
+        # with partially-updated weights and then replaying the full epoch would
+        # diverge from uninterrupted training. Restart from that clean boundary.
+        ckpt_path = args.exp_dir / 'model.pt'
+        if ckpt_path.exists():
+            print(f"Kept {ckpt_path}. Re-run with --resume; epoch {epoch} restarts cleanly.")
+        else:
+            print("No completed epoch exists yet; the next run restarts from epoch 0.")
         # Propagate SIGINT as a non-zero exit so the one-GPU master workflow does
         # not continue into an expert/package phase from an incomplete checkpoint.
         raise

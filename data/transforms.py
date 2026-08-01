@@ -109,6 +109,7 @@ class DataTransform:
                 target.shape,
                 bbox_mask=bbox_mask,
                 boxes=boxes,
+                sample_key=(fname, int(slice)),
             )
             if applied:
                 target = aug_target

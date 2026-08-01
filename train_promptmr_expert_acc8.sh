@@ -3,6 +3,8 @@ set -euo pipefail
 
 # Same epoch-30 full-state fork as acc4, but train/validate only acc8.
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export PYTHONHASHSEED=430
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
 
 python train.py \
   -b 1 \
@@ -17,6 +19,7 @@ python train.py \
   --weight-decay 0.0001 \
   --accum-steps 2 \
   --num-workers 4 \
+  --seed 430 \
   --resume \
   --fork-from '../result/promptmr_c8f48s12_base/checkpoints/model.pt' \
   --fork-epoch 30 \

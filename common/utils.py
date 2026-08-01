@@ -8,7 +8,8 @@ from skimage.metrics import structural_similarity
 import h5py
 import numpy as np
 import torch
-import random
+
+from common.reproducibility import seed_everything
 
 def save_reconstructions(reconstructions, out_dir, targets=None, inputs=None):
     """
@@ -47,13 +48,7 @@ def ssim_loss(gt, pred, maxval=None):
     return 1 - ssim
 
 def seed_fix(n):
-    torch.manual_seed(n)
-    torch.cuda.manual_seed(n)
-    torch.cuda.manual_seed_all(n)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
-    np.random.seed(n)
-    random.seed(n)
+    seed_everything(n)
 
 def center_crop(data, height, width):
     """

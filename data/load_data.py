@@ -1,5 +1,7 @@
 import h5py
+import torch
 from data.transforms import DataTransform
+from data.samplers import EpochRandomSampler
 from torch.utils.data import Dataset, DataLoader, ConcatDataset
 from pathlib import Path
 import numpy as np
@@ -173,18 +175,30 @@ def create_data_loaders(data_path, args, shuffle=False, isforward=False, augment
 
     # Data loading할 때 __getitem__ 호출
     num_workers = int(getattr(args, "num_workers", 0))
+    run_seed = getattr(args, "seed", 430)
+    sampler = None
+    if shuffle:
+        if run_seed is None:
+            run_seed = torch.initial_seed()
+        sampler = EpochRandomSampler(data_storage, run_seed)
     loader_kwargs = dict(
         dataset=data_storage,
         batch_size=args.batch_size,
-        shuffle=shuffle,
+        shuffle=False,
+        sampler=sampler,
         num_workers=num_workers,
         pin_memory=(num_workers > 0),
     )
     if num_workers > 0:
         loader_kwargs["persistent_workers"] = True
-        # fork() copies the augmentor's numpy RandomState into every worker, so
-        # without re-seeding all workers would draw identical augmentation
-        # transforms. Re-seed numpy + the augmentor RNG per worker.
+        # Keep worker creation from consuming the main/model RNG stream. Actual
+        # augmentation is stateless per (seed, epoch, file, slice) below.
+        worker_generator = torch.Generator()
+        worker_generator.manual_seed(int(run_seed))
+        loader_kwargs["generator"] = worker_generator
+        # Seed any incidental worker-local NumPy use. MRAugment itself is reset
+        # per sample from (run seed, epoch, filename, slice), so it does not rely
+        # on worker lifetime or this stream for reproducibility.
         loader_kwargs["worker_init_fn"] = _seed_worker
     data_loader = DataLoader(**loader_kwargs)
     return data_loader

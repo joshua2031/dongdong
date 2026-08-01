@@ -5,6 +5,8 @@ set -euo pipefail
 # completed epoch 30.  The LR scheduler deliberately keeps a 50-epoch horizon
 # so acc4/acc8 experts can fork the full state and continue epochs 30..49.
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export PYTHONHASHSEED=430
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
 
 python train.py \
   -b 1 \
@@ -19,6 +21,7 @@ python train.py \
   --weight-decay 0.0001 \
   --accum-steps 2 \
   --num-workers 4 \
+  --seed 430 \
   --resume \
   -r 50 \
   -n 'promptmr_c8f48s12_base' \

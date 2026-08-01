@@ -20,6 +20,8 @@ Adaptations for this codebase:
     sample is returned unaugmented.
   * The scheduling epoch is stored in a shared tensor so DataLoader worker
     processes (fork) observe ``set_epoch`` updates from the main process.
+  * Each sample's RNG is derived from ``(run seed, epoch, filename, slice)`` so
+    augmentation is invariant to worker assignment, prefetch timing, and resume.
 
 Reference schedule (exp): p(t<D)=0, else
     p(t) = p_max/(1-e^{-c}) * (1 - e^{-c (t-D)/(T-D)}),  c = aug_exp_decay.
@@ -27,6 +29,7 @@ Knee defaults: p_max=0.55, c=5, D=0, T=num_epochs.
 """
 
 from dataclasses import dataclass
+import hashlib
 from math import exp
 from types import SimpleNamespace
 
@@ -384,7 +387,16 @@ class DataAugmentor:
         c = self.cfg.aug_exp_decay / (T - D)
         return p_max / (1 - exp(-(T - D) * c)) * (1 - exp(-(t - D) * c))
 
-    def __call__(self, kspace, num_adj_slices, target_size, bbox_mask=None, boxes=None):
+    def _set_sample_rng(self, sample_key):
+        """Make augmentation independent of worker lifetime and resume history."""
+        if sample_key is None or self.cfg.seed is None:
+            return
+        token = f"{int(self.cfg.seed)}|{self._cur_epoch()}|{sample_key[0]}|{sample_key[1]}"
+        digest = hashlib.blake2b(token.encode("utf-8"), digest_size=4).digest()
+        self.pipeline.rng = np.random.RandomState(int.from_bytes(digest, "little"))
+
+    def __call__(self, kspace, num_adj_slices, target_size, bbox_mask=None,
+                 boxes=None, sample_key=None):
         """Augment fully-sampled adjacent k-space ``(adj*coil, H, W, 2)``.
 
         Returns ``(kspace_out, target_or_None, applied, bbox_mask, boxes)``.
@@ -400,6 +412,10 @@ class DataAugmentor:
         self.pipeline.set_augmentation_strength(p)
         if p <= 0.0:
             return kspace, None, False, bbox_mask, boxes
+
+        # A sample gets the same transform for the same epoch regardless of
+        # shuffle order, worker assignment, process restart, or prefetch timing.
+        self._set_sample_rng(sample_key)
 
         source_size = (int(kspace.shape[-3]), int(kspace.shape[-2]))
         has_boxes = boxes is not None and bool(

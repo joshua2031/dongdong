@@ -5,6 +5,8 @@ set -euo pipefail
 # train only acc4 for epochs 30..49.  delay=29 makes exp MRAugment non-zero from
 # the first expert epoch (epoch 30), while retaining a gradual ramp.
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export PYTHONHASHSEED=430
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
 
 python train.py \
   -b 1 \
@@ -19,6 +21,7 @@ python train.py \
   --weight-decay 0.0001 \
   --accum-steps 2 \
   --num-workers 4 \
+  --seed 430 \
   --resume \
   --fork-from '../result/promptmr_c8f48s12_base/checkpoints/model.pt' \
   --fork-epoch 30 \
